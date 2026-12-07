@@ -1,1 +1,1 @@
-# foolery-larp
+# thanos-larp
