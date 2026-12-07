@@ -19,7 +19,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default'; cache_dir = 'default' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -119,6 +119,11 @@ if ($opt['fsr_version'] -notin 'default', 'auto', '3.1', '4') {
 if ($opt['async_saves'] -notin 'on', 'off') {
     throw "${ini}: async_saves is on or off, not $($opt['async_saves'])"
 }
+# cache_dir: the package's cache\ (default) or another package's, so two packages of one translation share the
+# shaders and pipelines built once (20 to 30 minutes) instead of building them again.
+if ($opt['cache_dir'] -ne 'default' -and -not (Test-Path -LiteralPath $opt['cache_dir'] -PathType Container)) {
+    throw "${ini}: cache_dir is default or an existing folder, not $($opt['cache_dir'])"
+}
 if ($opt['pipeline_background_threads'] -notmatch '^(default|[1-9]|[12][0-9]|3[0-2])$') {
     throw "${ini}: pipeline_background_threads is default or a number from 1 to 32, not $($opt['pipeline_background_threads'])"
 }
@@ -152,7 +157,7 @@ $xess = $opt['xess_fg'] -ne 'off' -and (Get-Xess)
 
 # Only these switches: none taken over from the shell this is started in.
 Get-ChildItem env:LARP_* | ForEach-Object { Remove-Item "env:$($_.Name)" }
-$env:LARP_CACHE_DIR = Join-Path $here 'cache'
+$env:LARP_CACHE_DIR = if ($opt['cache_dir'] -ne 'default') { $opt['cache_dir'] } else { Join-Path $here 'cache' }
 $env:LARP_DATA_DIR = Join-Path $here 'data'
 if ($opt['frame_rate'] -ne 'default') { $env:LARP_FRAME_RATE = $opt['frame_rate'] }
 $env:LARP_DLSS_PATH = Join-Path $bin 'dlss'
