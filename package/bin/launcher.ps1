@@ -645,11 +645,11 @@ $card = New-Card $b 'PIPELINES & CPU'
 $g = New-Grid $card
 Add-Choice $g 'pipeline_wait' 'Pipeline wait' @(@('Full (always right)', 'full'), @('8 ms (smoother)', '8'), @('4 ms (smoothest)', '4')) (Get-Opt 'pipeline_wait' 'full') 'Short stutters while driving: try 8 ms. Something can be missing for one frame.' $pg
 Add-Choice $g 'pipeline_hold' 'Start waits for' @(@('All shaders (default)', 'all'), @('Only those used before (faster)', 'drawn')) (Get-Opt 'pipeline_hold' 'all') 'Faster to the menu; the rest is built while you play.' $pg
-Add-Choice $g 'swap_buffers' 'Swap chain buffers' @(@('3 (default, as larp-amd 4.6)', '3'), @('2 (least input lag)', '2')) (Get-Opt 'swap_buffers' '3') '3: evener frame times at full GPU load. 2: up to one frame less input lag.' $pg
+Add-Choice $g 'swap_buffers' 'Swap chain buffers' @(@('2 (default)', '2'), @('3 (larp-amd 4.6)', '3')) (Get-Opt 'swap_buffers' '2') '2 measured the evenest frame times; 3 is larp-amd 4.6''s choice.' $pg
 Add-Choice $g 'cpu_cores' 'CPU cores' @(@('Fast cores (default)', 'fast'), @('Free (Windows decides)', 'free')) (Get-Opt 'cpu_cores' 'fast') 'Intel CPUs with E-cores and stutter: try Free.' $pg
 $card = New-Card $b 'FRAME GENERATION & ANTI-ALIASING'
 $g = New-Grid $card
-Add-Choice $g 'fg_proxy' 'Frame generation pacing' @(@('AMD swap chain (default, as larp-amd 4.6)', 'on'), @('larp (its pacer alone presents)', 'off')) (Get-Opt 'fg_proxy' 'on') 'Only for FSR frame generation. Stutter, flicker or black frames: try larp.' $pg
+Add-Choice $g 'fg_proxy' 'Frame generation pacing' @(@('larp (default)', 'off'), @('AMD swap chain (larp-amd 4.6; presents every frame, also without frame generation)', 'on')) (Get-Opt 'fg_proxy' 'off') 'AMD swap chain made frame times uneven on an RDNA 3 card. Stay on larp unless FSR frame generation ghosts.' $pg
 Add-Choice $g 'fsr_fg_version' 'FSR frame generation version' @(@('Auto (3.1 with AMD''s swap chain)', 'default'), @('3.1', '3.1'), @('4.0 (RX 9000, untested)', '4.0')) (Get-Opt 'fsr_fg_version' 'default') '' $pg
 Add-Choice $g 'game_taa' 'Game''s anti-aliasing' @(@('Auto (off while FSR, XeSS or DLSS upscales)', 'auto'), @('Keep the game''s own', 'keep')) (Get-Opt 'game_taa' 'auto') 'Lights or shadows flicker: try Keep (a little softer picture).' $pg
 
