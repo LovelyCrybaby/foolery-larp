@@ -50,7 +50,10 @@ Set-Content (Join-Path $Out 'BUILD.txt') -Encoding utf8 -Value @(
     "larp.exe built $(Get-Date -Format 'yyyy-MM-dd HH:mm') from the larp hybrid repo, commit $commit$dirty."
     'Base: iceboerg00/larp-amd v2026.12.06-amd-4.5.1 (f074d77); additions after foolery-larp v2026.12.07.1:'
     'even frame pacing (default on), FSR 3.1 in place of FSR 4 unless RX 9000, game saves in the background,'
-    'perf breakdown log line, commit-headroom guard for kept pipelines, launcher settings export.'
+    'perf breakdown log line, commit-headroom guard for kept pipelines, launcher settings export,'
+    'key-cap prompts that follow the bindings (ported from Jaxe).'
+    'V2: effects and ray tracing presets (run values, F10 wins), buffer copies ahead and send lists as prepared'
+    '(from foolery-larp, off by default, report modes), the wheel no longer changes launcher choices.'
     'Shader translation identical to larp-amd 4.5.1 (same translator digests): its cache stays valid.'
 )
 Write-Host "dist: $Out"

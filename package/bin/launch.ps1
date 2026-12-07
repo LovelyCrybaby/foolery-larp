@@ -19,7 +19,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default'; cache_dir = 'default' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default'; cache_dir = 'default'; effects_preset = 'off'; lighting_preset = 'off'; buffer_ahead = 'off'; send_as_prepared = 'off' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -116,6 +116,18 @@ if ($opt['frame_pacing'] -notin 'even', 'grid') {
 if ($opt['fsr_version'] -notin 'default', 'auto', '3.1', '4') {
     throw "${ini}: fsr_version is default, auto, 3.1 or 4, not $($opt['fsr_version'])"
 }
+if ($opt['effects_preset'] -notin 'off', 'balanced', 'performance') {
+    throw "${ini}: effects_preset is off, balanced or performance, not $($opt['effects_preset'])"
+}
+if ($opt['lighting_preset'] -notin 'off', 'reduced', 'minimal') {
+    throw "${ini}: lighting_preset is off, reduced or minimal, not $($opt['lighting_preset'])"
+}
+if ($opt['buffer_ahead'] -notin 'off', 'report', 'on') {
+    throw "${ini}: buffer_ahead is off, report or on, not $($opt['buffer_ahead'])"
+}
+if ($opt['send_as_prepared'] -notin 'off', 'report', 'on') {
+    throw "${ini}: send_as_prepared is off, report or on, not $($opt['send_as_prepared'])"
+}
 if ($opt['async_saves'] -notin 'on', 'off') {
     throw "${ini}: async_saves is on or off, not $($opt['async_saves'])"
 }
@@ -193,6 +205,12 @@ if ($opt['shader_replace'] -eq 'off') { $env:LARP_SHADER_REPLACE = '0' }
 if ($opt['frame_pacing'] -eq 'grid') { $env:LARP_EVEN_PACING = '0' }
 if ($opt['fsr_version'] -ne 'default') { $env:LARP_FSR_VERSION = $opt['fsr_version'] }
 if ($opt['async_saves'] -eq 'off') { $env:LARP_ASYNC_SAVES = '0' }
+if ($opt['effects_preset'] -ne 'off') { $env:LARP_EFFECTS_PRESET = $opt['effects_preset'] }
+if ($opt['lighting_preset'] -ne 'off') { $env:LARP_LIGHTING_PRESET = $opt['lighting_preset'] }
+if ($opt['buffer_ahead'] -eq 'report') { $env:LARP_BUFFER_AHEAD = 'report' }
+if ($opt['buffer_ahead'] -eq 'on') { $env:LARP_BUFFER_AHEAD = '1' }
+if ($opt['send_as_prepared'] -eq 'report') { $env:LARP_SEND_AS_PREPARED = 'report' }
+if ($opt['send_as_prepared'] -eq 'on') { $env:LARP_SEND_AS_PREPARED = '1' }
 if ($opt['pipeline_background_threads'] -ne 'default') { $env:LARP_PIPELINE_BACKGROUND_THREADS = $opt['pipeline_background_threads'] }
 
 $logs = Join-Path $here 'logs'

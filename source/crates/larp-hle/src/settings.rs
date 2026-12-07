@@ -205,6 +205,98 @@ fn parse(s: &Setting, value: &str) -> Option<Pick> {
         .map(Some)
 }
 
+/// `LARP_EFFECTS_PRESET` (launcher: Effects preset): GPU-heavy effects lowered for this run.
+/// `balanced` keeps the look close; `performance` takes the cheapest values. Nothing is written
+/// into settings.ini, and an option the file sets (not `default`) keeps the file's value.
+const EFFECTS_BALANCED: &[(&str, &str)] = &[
+    ("ssro_sample_count", "2"),
+    ("pom_quality", "medium"),
+    ("tree_tessellation_enabled", "off"),
+    ("water_tessellation_quality", "medium"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("alpha_transmission", "medium"),
+    ("shadow_particle_shadows", "off"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_soft_shadows", "medium"),
+];
+const EFFECTS_PERFORMANCE: &[(&str, &str)] = &[
+    ("ssro_sample_count", "1"),
+    ("pom_quality", "low"),
+    ("tree_tessellation_enabled", "off"),
+    ("water_tessellation_quality", "low"),
+    ("volumetrics_raymarch_resolution_unclamped", "off"),
+    ("alpha_transmission", "low"),
+    ("shadow_particle_shadows", "off"),
+    ("shadow_grass_shadows", "low"),
+    ("shadow_soft_shadows", "low"),
+];
+/// `LARP_LIGHTING_PRESET` (launcher: Ray tracing preset): the real-time ray-traced lighting
+/// passes, as [`EFFECTS_BALANCED`] (file values win).
+const LIGHTING_REDUCED: &[(&str, &str)] = &[
+    ("rt_dynamic_shadows", "off"),
+    ("rt_local_shadows", "low"),
+    ("rt_lod_light_shadows", "off"),
+    ("global_illumination_quality", "medium"),
+];
+const LIGHTING_MINIMAL: &[(&str, &str)] = &[
+    ("rt_dynamic_shadows", "off"),
+    ("rt_local_shadows", "low"),
+    ("rt_lod_light_shadows", "off"),
+    ("rt_directional_shadows", "low"),
+    ("bvh_quality", "low"),
+    ("global_illumination_quality", "low"),
+];
+
+/// The preset values asked for by `effects` and `lighting` (the variables' texts), in order:
+/// a key both name takes the later one's value.
+fn preset_values(effects: Option<&str>, lighting: Option<&str>) -> Vec<(&'static str, &'static str)> {
+    let effects: &[(&str, &str)] = match effects.map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("balanced") => EFFECTS_BALANCED,
+        Some(t) if t.eq_ignore_ascii_case("performance") => EFFECTS_PERFORMANCE,
+        _ => &[],
+    };
+    let lighting: &[(&str, &str)] = match lighting.map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("reduced") => LIGHTING_REDUCED,
+        Some(t) if t.eq_ignore_ascii_case("minimal") => LIGHTING_MINIMAL,
+        _ => &[],
+    };
+    effects.iter().chain(lighting).copied().collect()
+}
+
+/// Puts the presets' values into this run's options the file leaves at default; the lines
+/// for the log.
+fn apply_presets(opts: &mut [Opt]) -> Vec<String> {
+    let effects = std::env::var("LARP_EFFECTS_PRESET").ok();
+    let lighting = std::env::var("LARP_LIGHTING_PRESET").ok();
+    let mut applied = Vec::new();
+    let mut kept = Vec::new();
+    for (key, value) in preset_values(effects.as_deref(), lighting.as_deref()) {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else { continue };
+        if o.wanted.is_some() || o.env.is_some() {
+            kept.push(key);
+            continue;
+        }
+        if let Some(Some(i)) = parse(o.def, value) {
+            o.running = Some(i);
+            applied.retain(|(k, _): &(&str, &str)| *k != key);
+            applied.push((key, value));
+        }
+    }
+    let mut lines = Vec::new();
+    if !applied.is_empty() {
+        lines.push(format!(
+            "presets (effects={}, lighting={}): {}",
+            effects.as_deref().unwrap_or("off"),
+            lighting.as_deref().unwrap_or("off"),
+            applied.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    if !kept.is_empty() {
+        lines.push(format!("presets: settings.ini's own values kept for {}", kept.join(", ")));
+    }
+    lines
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
@@ -470,6 +562,13 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
+    }
+    let preset_lines = apply_presets(&mut opts);
+    for line in &preset_lines {
+        println!("settings       {line}");
+        tracing::info!("settings: {line}");
+    }
+    for o in &mut opts {
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
@@ -928,4 +1027,19 @@ mod tests {
         assert_eq!(parse(s, "1"), Some(Some(1)));
         assert_eq!(parse(s, "boost"), None);
     }
+
+    #[test]
+    fn preset_values_are_values_of_their_options() {
+        for (effects, lighting) in [("balanced", "reduced"), ("performance", "minimal")] {
+            let values = preset_values(Some(effects), Some(lighting));
+            assert!(!values.is_empty());
+            for (key, value) in values {
+                let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no option {key}"));
+                assert!(matches!(parse(s, value), Some(Some(_))), "{key} = {value}");
+            }
+        }
+        assert!(preset_values(None, None).is_empty());
+        assert!(preset_values(Some("off"), Some("default")).is_empty());
+    }
+
 }

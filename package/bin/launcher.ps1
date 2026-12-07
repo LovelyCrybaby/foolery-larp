@@ -106,7 +106,7 @@ if (Test-Path $state) {
 
 # --- the window ---
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'larp hybrid launcher'
+$form.Text = 'larp hybrid V2 launcher'
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -142,6 +142,19 @@ function Add-Choice([string]$label, [object[]]$items, [int]$selected, [string]$h
     $c.Size = New-Object System.Drawing.Size(390, 24)
     foreach ($i in $items) { [void]$c.Items.Add($i[0]) }
     $c.SelectedIndex = [Math]::Max(0, $selected)
+    # The wheel scrolls the page, not the choice under the pointer (a stray turn changed choices
+    # such as the RX 6000 fix, which builds every shader again); open the list to pick by wheel.
+    $c.Add_MouseWheel({
+        param($s, $e)
+        if ($s.DroppedDown) { return }
+        $e.Handled = $true
+        $p = $s.Parent
+        if ($p -and $p.VerticalScroll.Visible) {
+            $v = $p.VerticalScroll.Value - [Math]::Sign($e.Delta) * 60
+            $v = [Math]::Max($p.VerticalScroll.Minimum, [Math]::Min($p.VerticalScroll.Maximum, $v))
+            $p.AutoScrollPosition = New-Object System.Drawing.Point(0, $v)
+        }
+    })
     $script:page.Controls.Add($c)
     if ($hint) {
         $h = Add-Label $hint ($script:y + 26) 200 390 $true
@@ -302,10 +315,23 @@ $pacings = @(@('Even (default: frames one interval apart, no catch-up bursts)', 
 $cPacing = Add-Choice 'Frame pacing' $pacings (Index-Of $pacings (Get-Opt 'frame_pacing' 'even')) 'Even keeps a 30 or 60 fps cap steady. Grid only to compare.'
 
 $fsrs = @(@('Auto (FSR 3.1; FSR 4 on RX 9000)', 'default'), @('FSR 3.1', '3.1'), @('FSR 4 (fast on RX 9000 only)', '4'), @('The runtime''s newest', 'auto'))
-$cFsr = Add-Choice 'FSR upscaler version' $fsrs (Index-Of $fsrs (Get-Opt 'fsr_version' 'default')) 'FSR 4 on an RX 7000 or older halves the frame rate at native resolution.'
+$cFsr = Add-Choice 'FSR upscaler version' $fsrs (Index-Of $fsrs (Get-Opt 'fsr_version' 'default')) 'FSR 4 runs a slower path on an RX 7000 or older: 3.1 leaves more GPU time.'
 
 $saveModes = @(@('In the background (default: no stop at autosaves)', 'on'), @('On the game''s thread (as larp-amd 4.5)', 'off'))
 $cSaves = Add-Choice 'Game saves' $saveModes (Index-Of $saveModes (Get-Opt 'async_saves' 'on')) ''
+
+# Hybrid V2 (options.ini effects_preset, lighting_preset, buffer_ahead, send_as_prepared).
+$effects = @(@('Off (the game''s values and F10)', 'off'), @('Balanced (lighter effects, close look)', 'balanced'), @('Performance (cheapest effects)', 'performance'))
+$cEffects = Add-Choice 'Effects preset' $effects (Index-Of $effects (Get-Opt 'effects_preset' 'off')) 'Screen-space samples, parallax, tessellation, particle and grass shadows. What you set in F10 wins.'
+
+$lightings = @(@('Off (the game''s values and F10)', 'off'), @('Reduced (moving and local RT shadows off)', 'reduced'), @('Minimal (also RT sun shadows, GI low)', 'minimal'))
+$cLighting = Add-Choice 'Ray tracing preset' $lightings (Index-Of $lightings (Get-Opt 'lighting_preset' 'off')) 'Ray-traced shadows and global illumination. What you set in F10 wins.'
+
+$aheads = @(@('Off (default)', 'off'), @('Measure only (logs what it would save)', 'report'), @('On (experimental)', 'on'))
+$cAhead = Add-Choice 'Buffer copies ahead' $aheads (Index-Of $aheads (Get-Opt 'buffer_ahead' 'off')) 'Makes buffer copies on a worker before draws need them, against draw-time stalls.'
+
+$sends = @(@('Off (default)', 'off'), @('Measure only (logs the gain)', 'report'), @('On (experimental)', 'on'))
+$cSend = Add-Choice 'Send lists as prepared' $sends (Index-Of $sends (Get-Opt 'send_as_prepared' 'off')) 'The card starts on the first lists while the rest are prepared.'
 
 # --- Controls: the keys of bindings.ini (mouse and keyboard) ---
 $keysPage = New-Object System.Windows.Forms.TabPage; $keysPage.Text = 'Controls'
@@ -373,6 +399,10 @@ function Save-Choices {
         frame_pacing    = $pacings[$cPacing.SelectedIndex][1]
         fsr_version     = $fsrs[$cFsr.SelectedIndex][1]
         async_saves     = $saveModes[$cSaves.SelectedIndex][1]
+        effects_preset  = $effects[$cEffects.SelectedIndex][1]
+        lighting_preset = $lightings[$cLighting.SelectedIndex][1]
+        buffer_ahead    = $aheads[$cAhead.SelectedIndex][1]
+        send_as_prepared = $sends[$cSend.SelectedIndex][1]
     }
     Write-Options $values
     # options.ini no longer fixes what the game's settings hold (it would win over F10 and this tab).

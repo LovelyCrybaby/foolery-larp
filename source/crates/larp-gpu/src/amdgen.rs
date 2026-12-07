@@ -43,8 +43,8 @@ pub(crate) fn set_host(is_amd: bool, generation: Option<AmdGen>) {
 }
 
 /// Whether the host device is an RDNA 4 card (RX 9000): the one generation whose hardware runs
-/// FSR 4's machine-learning upscaler at speed. On RDNA 3 the runtime offers FSR 4 too, and native
-/// 1440p with it fell to 10 fps on an RDNA 3 card (FSR 3.1: over 25).
+/// FSR 4's machine-learning upscaler at speed. On RDNA 3 the runtime offers FSR 4 too, on a slower
+/// path that costs more GPU time per frame than FSR 3.1.
 pub(crate) fn host_is_rdna4() -> bool {
     HOST.get().is_some_and(|&(amd, generation)| amd && generation == Some(AmdGen::Rdna4))
 }
