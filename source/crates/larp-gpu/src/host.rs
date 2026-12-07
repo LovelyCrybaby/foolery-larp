@@ -660,6 +660,21 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Windows' commit headroom in bytes (`CommitLimit - CommitTotal`), from `K32GetPerformanceInfo`
+/// (from foolery-larp). Below a few GB the next large allocation of any process can fail.
+pub(crate) fn available_commit_headroom() -> Option<u64> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
+    // SAFETY: a writable PERFORMANCE_INFORMATION of the given size.
+    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        return None;
+    }
+    let used = (info.CommitTotal as u64).saturating_mul(info.PageSize as u64);
+    let limit = (info.CommitLimit as u64).saturating_mul(info.PageSize as u64);
+    Some(limit.saturating_sub(used))
+}
+
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled down
 /// when free physical RAM is low. Never returns less than 2,000 ms.
@@ -1530,6 +1545,36 @@ fn presents_landed(last: u64) {
     }
 }
 
+/// The last [`presents_ahead_line`] (Present call average and longest, landing average and
+/// longest, ms) and [`card_clock_line`] (busy %, idle, idle behind the submitting thread, the
+/// submitting thread's wait, ms), for the `perf breakdown` line at info level (from
+/// foolery-larp): what limits a frame, the card or the CPU, without a debug log.
+static LAST_PRESENT_SUMMARY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+static LAST_CLOCK_SUMMARY: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn store_summary(slots: &[std::sync::atomic::AtomicU64], values: &[f64]) {
+    for (slot, v) in slots.iter().zip(values) {
+        slot.store(v.to_bits(), Ordering::Relaxed);
+    }
+}
+
+fn summary(slots: &[std::sync::atomic::AtomicU64; 4]) -> [f64; 4] {
+    slots.each_ref().map(|s| f64::from_bits(s.load(Ordering::Relaxed)))
+}
+
+/// The `perf breakdown` line, after the frame-rate line.
+fn perf_breakdown_line() {
+    let [busy, idle, behind, stood] = summary(&LAST_CLOCK_SUMMARY);
+    let [p_avg, p_max, g_avg, g_max] = summary(&LAST_PRESENT_SUMMARY);
+    let free_ram = available_physical_ram().map_or(0, |b| b >> 20);
+    let commit_free = available_commit_headroom().map_or(0, |b| b >> 20);
+    tracing::info!(
+        "perf breakdown: gpu_busy={busy:.0}% card_idle={idle:.1}ms (behind_submit={behind:.1}ms) \
+         submit_wait={stood:.1}ms | present={p_avg:.1}ms (max {p_max:.1}ms) gpu_land={g_avg:.1}ms (max {g_max:.1}ms) | \
+         free_ram={free_ram}MB commit_free={commit_free}MB"
+    );
+}
+
 /// For the frame-rate line: [`PresentsAhead`].
 fn presents_ahead_line() {
     let mut p = presents_ahead();
@@ -1538,6 +1583,15 @@ fn presents_ahead_line() {
         return;
     }
     let n = p.presents as f64;
+    store_summary(
+        &LAST_PRESENT_SUMMARY,
+        &[
+            p.call.0 as f64 / n / 1000.0,
+            p.call.1 as f64 / 1000.0,
+            if p.land.0 == 0 { 0.0 } else { p.land.1 as f64 / p.land.0 as f64 / 1000.0 },
+            p.land.2 as f64 / 1000.0,
+        ],
+    );
     tracing::debug!(
         "presents sent ahead: {} since the last line; earlier presents the card had not finished at each: {:.2} on \
          average, {} at most; the swap chain's Present call {:.2} ms on average, {:.1} ms the longest; from that call \
@@ -1560,6 +1614,7 @@ fn card_clock_line(frames: f64, ms: f64) -> f64 {
     let [idle, behind, stood, both, graphics, compute] =
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    store_summary(&LAST_CLOCK_SUMMARY, &[busy, idle, behind, stood]);
     tracing::debug!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
@@ -1929,6 +1984,7 @@ fn create() -> windows::core::Result<Host> {
         // byte offset views (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see
         // `crate::byteviews`). An RX 9000 card with an old driver lacks them too (#80).
         let generation = ids.filter(|_| is_amd).and_then(|(_, device)| crate::amdgen::generation(device));
+        crate::amdgen::set_host(is_amd, generation);
         let byte_offset_views = {
             let mut options = [0i32; 4];
             device
@@ -13195,6 +13251,7 @@ impl Meter {
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
             );
+            perf_breakdown_line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

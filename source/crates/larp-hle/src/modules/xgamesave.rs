@@ -328,6 +328,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -881,9 +882,80 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// `LARP_ASYNC_SAVES` (on unless `0` or `off`): an update is written on a thread of ours and the
+/// call completes when it is on disk, as on the console, instead of on the title's thread before
+/// the call returns. Every blob is flushed to disk (`sync_all`) and a folder renamed: the game
+/// stood still for 0.7 and 2.1 s at two autosaves of one run (larp-amd 4.5.1, RDNA 3 card).
+fn async_saves() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_ASYNC_SAVES")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        tracing::info!(
+            on = !off,
+            "game save: updates written on a thread of ours, in the order the title submits them (LARP_ASYNC_SAVES)"
+        );
+        !off
+    })
+}
+
+/// The order of asynchronous submits: each takes a ticket on the title's thread as it submits,
+/// and runs when the turn reaches it, so two quick saves of one container commit in the order the
+/// title made them. Tickets of calls that never began are skipped.
+struct Turns {
+    next: u64,
+    skipped: Vec<u64>,
+}
+static TICKETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TURNS: (Mutex<Turns>, std::sync::Condvar) =
+    (Mutex::new(Turns { next: 0, skipped: Vec::new() }), std::sync::Condvar::new());
+
+/// Ends `ticket`'s turn (run, or never begun) and wakes the submits waiting for theirs.
+fn end_turn(ticket: u64) {
+    let (lock, turn) = &TURNS;
+    let mut t = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if t.next == ticket {
+        t.next += 1;
+        while let Some(i) = t.skipped.iter().position(|&s| s == t.next) {
+            t.skipped.swap_remove(i);
+            t.next += 1;
+        }
+    } else {
+        t.skipped.push(ticket);
+    }
+    turn.notify_all();
+}
+
+/// Waits until it is `ticket`'s turn.
+fn wait_turn(ticket: u64) {
+    let (lock, turn) = &TURNS;
+    let mut t = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while t.next != ticket {
+        t = turn.wait(t).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    let identity = (&raw const SUBMIT).cast();
+    // A copy: the title may close the update's handle once the call is made.
+    let Some(update) = get(update).cloned() else { return xasync::finished(block, identity, E_INVALIDARG) };
+    if !async_saves() {
+        return xasync::finished(block, identity, update.submit());
+    }
+    let ticket = TICKETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let hr = xasync::pending_with(block, identity, move || {
+        wait_turn(ticket);
+        let started = std::time::Instant::now();
+        let hr = update.submit();
+        end_turn(ticket);
+        tracing::debug!(ms = started.elapsed().as_millis() as u64, hr, "game save: update written");
+        if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
+    });
+    if hr < 0 {
+        // Never began: its work is not run, its turn is passed over.
+        end_turn(ticket);
+    }
+    hr
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -922,3 +994,31 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod turn_tests {
+    use super::{end_turn, wait_turn};
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn submits_run_in_ticket_order_and_skipped_tickets_pass() {
+        let order = Arc::new(Mutex::new(Vec::new()));
+        // Ticket 2 never began: its turn is passed over.
+        end_turn(2);
+        let threads: Vec<_> = [5u64, 4, 3, 1, 0]
+            .into_iter()
+            .map(|ticket| {
+                let order = order.clone();
+                std::thread::spawn(move || {
+                    wait_turn(ticket);
+                    order.lock().unwrap().push(ticket);
+                    end_turn(ticket);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), [0, 1, 3, 4, 5]);
+    }
+}

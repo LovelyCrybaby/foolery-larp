@@ -37,17 +37,42 @@ static FRAME: AtomicU64 = AtomicU64::new(0);
 /// When the last frame began, for even pacing ([`even_pacing`]).
 static LAST_BEGIN: Mutex<Option<Instant>> = Mutex::new(None);
 
-/// `LARP_EVEN_PACING=1`: frames begin at least one interval apart, never
-/// sooner to catch up (see [`wait`]). Off unless set. (Zelbrad/VIda-LARP 6426a77.)
+/// Even pacing (`LARP_EVEN_PACING`, on unless `0` or `off`): frames begin at
+/// least one interval apart, never sooner to catch up (see [`wait`]).
+/// (Zelbrad/VIda-LARP 6426a77; hybrid: on by default, as a steady 30 fps
+/// cap showed 5 to 7 ms of frame-to-frame jitter on the grid.)
 fn even_pacing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_EVEN_PACING").is_ok_and(|v| v.trim() == "1");
+        let on = parse_even_pacing(std::env::var("LARP_EVEN_PACING").ok().as_deref());
         if on {
-            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up)");
+            tracing::info!("frame pacing: even (a frame begins at least one interval after the last, never sooner to catch up; LARP_EVEN_PACING=0 turns it off)");
+        } else {
+            tracing::info!("frame pacing: on the clock's grid (LARP_EVEN_PACING=0)");
         }
         on
     })
+}
+
+fn parse_even_pacing(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// The last stretch of an even-paced wait that is spun, not slept: a sleep
+/// at 1 ms timer resolution wakes up to a millisecond or two late, which a
+/// 33 ms frame shows as jitter.
+const SPIN_TAIL: Duration = Duration::from_micros(1500);
+
+/// Sleeps `wait`, the last [`SPIN_TAIL`] of it spun (yielding), so the frame
+/// begins on time to a few tens of microseconds.
+fn precise_sleep(wait: Duration) {
+    let deadline = Instant::now() + wait;
+    if wait > SPIN_TAIL {
+        std::thread::sleep(wait - SPIN_TAIL);
+    }
+    while Instant::now() < deadline {
+        std::thread::yield_now();
+    }
 }
 
 fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
@@ -181,7 +206,11 @@ pub(crate) extern "system" fn wait(
         std::thread::sleep(limit);
         TIMEOUT
     } else {
-        std::thread::sleep(wait);
+        if even {
+            precise_sleep(wait);
+        } else {
+            std::thread::sleep(wait);
+        }
         last(kind).fetch_max(tick, Ordering::Relaxed);
         if even {
             // The begin kept on the even schedule when on time (the sleep's few hundred
@@ -240,4 +269,26 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn even_pacing_is_on_unless_turned_off() {
+        assert!(parse_even_pacing(None));
+        assert!(parse_even_pacing(Some("1")));
+        assert!(parse_even_pacing(Some("even")));
+        assert!(!parse_even_pacing(Some("0")));
+        assert!(!parse_even_pacing(Some(" Off ")));
+    }
+
+    #[test]
+    fn precise_sleep_does_not_wake_early() {
+        let wait = Duration::from_millis(5);
+        let started = Instant::now();
+        precise_sleep(wait);
+        assert!(started.elapsed() >= wait);
+    }
 }

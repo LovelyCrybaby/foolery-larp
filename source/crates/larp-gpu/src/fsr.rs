@@ -211,6 +211,47 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// Why [`pick_upscale_version`] picked a version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// `LARP_FSR_VERSION` named it.
+    Asked,
+    /// FSR 3.1 in place of FSR 4 on a card that is not an RX 9000.
+    NotRdna4,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Picked {
+    id: u64,
+    name: String,
+    why: Pick,
+}
+
+/// The upscaler version to override the runtime's own pick with, if any (hybrid, after
+/// foolery-larp's `pick_upscale_version`): the one `LARP_FSR_VERSION` names (`3`, `3.1`, `3.1.6`,
+/// `4`; `auto` keeps the runtime's newest); unset, FSR 3.1 when the runtime offers FSR 4 and the
+/// card is not an RX 9000 (`rdna4`), whose hardware alone runs FSR 4's upscaler at speed. Foolery
+/// took 3.1 on every card, RX 9000 included; here an RX 9000 keeps FSR 4.
+fn pick_upscale_version(requested: Option<&str>, available: &[(u64, String)], rdna4: bool) -> Option<Picked> {
+    if let Some(want) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        if want.eq_ignore_ascii_case("auto") || want.eq_ignore_ascii_case("default") {
+            return None;
+        }
+        return available
+            .iter()
+            .find(|(_, name)| name == want || name.starts_with(&format!("{want}.")))
+            .map(|(id, name)| Picked { id: *id, name: name.clone(), why: Pick::Asked });
+    }
+    if rdna4 || !available.iter().any(|(_, name)| name.starts_with("4.")) {
+        return None;
+    }
+    available
+        .iter()
+        .find(|(_, name)| name.starts_with("3.1."))
+        .or_else(|| available.iter().find(|(_, name)| name.starts_with("3.")))
+        .map(|(id, name)| Picked { id: *id, name: name.clone(), why: Pick::NotRdna4 })
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -233,21 +274,28 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    let mut override_desc = std::env::var("LARP_FSR_VERSION")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .and_then(|want| {
-            ffx::versions(ffx::CREATE_UPSCALE)
-                .into_iter()
-                .find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")))
-                .map(|(id, name)| {
-                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
-                    ffx::OverrideVersion {
-                        header: Header::new(ffx::OVERRIDE_VERSION),
-                        version_id: id,
-                    }
-                })
+    let requested = std::env::var("LARP_FSR_VERSION").ok();
+    let available = ffx::versions(ffx::CREATE_UPSCALE);
+    let mut override_desc =
+        pick_upscale_version(requested.as_deref(), &available, crate::amdgen::host_is_rdna4()).map(|pick| {
+            match pick.why {
+                Pick::Asked => tracing::info!(
+                    requested = requested.as_deref().unwrap_or("").trim(),
+                    selected = %pick.name,
+                    id = format_args!("{:#x}", pick.id),
+                    "FSR: overriding upscaler version (LARP_FSR_VERSION)"
+                ),
+                Pick::NotRdna4 => tracing::info!(
+                    selected = %pick.name,
+                    id = format_args!("{:#x}", pick.id),
+                    "FSR: FSR 3.1 in place of FSR 4 on a card that is not an RX 9000 (FSR 4's upscaler is slow there; \
+                     LARP_FSR_VERSION=4 keeps FSR 4)"
+                ),
+            }
+            ffx::OverrideVersion {
+                header: Header::new(ffx::OVERRIDE_VERSION),
+                version_id: pick.id,
+            }
         });
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
@@ -400,6 +448,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            // (From foolery-larp.) A frame time or motion vector scale the runtime cannot use (0,
+            // NaN, infinite: seen around a frame reset) takes a neutral one, not a smeared frame.
+            if !d.frame_ms.is_finite() || d.frame_ms <= 0.0 {
+                d.frame_ms = 33.33;
+            }
+            for scale in &mut d.vectors_scale {
+                if !scale.is_finite() || *scale == 0.0 {
+                    *scale = 1.0;
+                }
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -470,4 +528,30 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::{Pick, pick_upscale_version};
+
+    fn offered() -> Vec<(u64, String)> {
+        vec![(1, "4.1.2".to_owned()), (2, "3.1.6".to_owned()), (3, "2.3.4".to_owned())]
+    }
+
+    #[test]
+    fn fsr_31_in_place_of_fsr_4_unless_rx_9000() {
+        let p = pick_upscale_version(None, &offered(), false).unwrap();
+        assert_eq!((p.id, p.why), (2, Pick::NotRdna4));
+        assert_eq!(pick_upscale_version(None, &offered(), true), None);
+        let no_fsr4 = vec![(2, "3.1.6".to_owned())];
+        assert_eq!(pick_upscale_version(None, &no_fsr4, false), None);
+    }
+
+    #[test]
+    fn the_variable_wins() {
+        assert_eq!(pick_upscale_version(Some("4"), &offered(), false).unwrap().id, 1);
+        assert_eq!(pick_upscale_version(Some("3.1"), &offered(), true).unwrap().id, 2);
+        assert_eq!(pick_upscale_version(Some(" auto "), &offered(), false), None);
+        assert_eq!(pick_upscale_version(Some(""), &offered(), false).unwrap().id, 2);
+    }
 }

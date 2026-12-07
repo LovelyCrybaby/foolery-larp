@@ -161,7 +161,7 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         // One a draw of an earlier run asked for is made and kept, as if
         // asked for already ([`drawn_before`]).
-        let drawn = !self.computes() && drawn_before(&self.key);
+        let drawn = !self.computes() && drawn_before(&self.key) && !drawn_commit_low();
         let warming = !self.computes() && !drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -184,7 +184,10 @@ impl Pending {
         }
         let compute = made.is_some() && self.computes();
         if drawn && made.is_some() {
-            KEPT_DRAWN.fetch_add(1, Ordering::Relaxed);
+            let kept = KEPT_DRAWN.fetch_add(1, Ordering::Relaxed) + 1;
+            if kept.is_multiple_of(DRAWN_COMMIT_CHECK_STRIDE) {
+                check_drawn_commit();
+            }
         }
         let keep = made.is_none() || compute || drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
@@ -360,6 +363,38 @@ fn keep_drawn() -> bool {
         tracing::info!(on, "pipelines: the ones draws asked for in earlier runs kept once made (LARP_KEEP_DRAWN)");
         on
     })
+}
+
+/// Kept drawn pipelines ([`keep_drawn`]) stop being kept, for the rest of the run, once Windows'
+/// commit headroom falls below this (from foolery-larp): each holds its driver code in memory,
+/// and a PC with 16 or 32 GB whose commit runs out fails its next large allocation. Those not
+/// kept are released for their blob as before `LARP_KEEP_DRAWN` and made again at a draw.
+const DRAWN_LOW_COMMIT_HEADROOM: u64 = 4 << 30;
+/// The headroom is looked at once every this many kept drawn pipelines.
+const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
+static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
+
+fn drawn_commit_low() -> bool {
+    DRAWN_COMMIT_LOW.load(Ordering::Relaxed)
+}
+
+/// Samples the commit headroom ([`DRAWN_LOW_COMMIT_HEADROOM`]).
+fn check_drawn_commit() {
+    if drawn_commit_low() {
+        return;
+    }
+    if let Some(headroom) = crate::host::available_commit_headroom()
+        && headroom < DRAWN_LOW_COMMIT_HEADROOM
+        && !DRAWN_COMMIT_LOW.swap(true, Ordering::Relaxed)
+    {
+        tracing::warn!(
+            headroom_mib = headroom >> 20,
+            floor_mib = DRAWN_LOW_COMMIT_HEADROOM >> 20,
+            kept = KEPT_DRAWN.load(Ordering::Relaxed),
+            "pipelines: Windows' commit headroom is below 4 GiB; drawn pipelines are no longer kept for the rest of the \
+             run (made again at a draw instead)"
+        );
+    }
 }
 
 /// Whether a draw of an earlier run asked for the graphics pipeline with
