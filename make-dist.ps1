@@ -24,7 +24,7 @@ Get-ChildItem (Join-Path $IcePackage 'bin') | Where-Object {
 } | ForEach-Object { Copy-Item $_.FullName (Join-Path $Out 'bin') -Recurse -Force }
 Copy-Item $exe (Join-Path $Out 'bin\larp.exe') -Force
 Copy-Item (Join-Path $repo 'package\bin\*.ps1') (Join-Path $Out 'bin') -Force
-foreach ($f in 'configure.cmd', 'launcher.cmd', 'series-s.cmd', 'series-x.cmd', 'bindings.ini', 'README.txt') {
+foreach ($f in 'configure.cmd', 'launcher.cmd', 'launcher-classic.cmd', 'series-s.cmd', 'series-x.cmd', 'bindings.ini', 'README.txt') {
     Copy-Item (Join-Path $repo "package\$f") $Out -Force
 }
 # options.ini: kept once there (your choices), else the package's with cache_dir set.
@@ -53,7 +53,9 @@ Set-Content (Join-Path $Out 'BUILD.txt') -Encoding utf8 -Value @(
     'perf breakdown log line, commit-headroom guard for kept pipelines, launcher settings export,'
     'key-cap prompts that follow the bindings (ported from Jaxe).'
     'V2: effects and ray tracing presets (run values, F10 wins), buffer copies ahead and send lists as prepared'
-    '(from foolery-larp, off by default, report modes), the wheel no longer changes launcher choices.'
+    '(from foolery-larp, off by default, report modes), the wheel no longer changes launcher choices,'
+    'distant detail preset (foolery-larp Far LODs), Foolery Larp''s launcher window with every hybrid option,'
+    'benchmark after Jaxe''s Tune (launcher page 05). launcher-classic.cmd: the plain launcher.'
     'Shader translation identical to larp-amd 4.5.1 (same translator digests): its cache stays valid.'
 )
 Write-Host "dist: $Out"

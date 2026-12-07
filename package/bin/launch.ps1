@@ -6,7 +6,9 @@
 # stream budget from options.ini, both in the package's folder, at each launch. The shader cache, the
 # game's saves and settings, and the log stay there too: cache\, data\, logs\play.log (written anew at
 # each launch).
-param([switch]$Intro, [switch]$SeriesS)
+# -Set "key=value;..." changes options.ini's values for this start only, -InputScript plays a pad input
+# script (LARP_INPUT_SCRIPT): both for the launcher's benchmark.
+param([switch]$Intro, [switch]$SeriesS, [string]$Set = '', [string]$InputScript = '')
 $ErrorActionPreference = 'Stop'
 $bin = $PSScriptRoot
 $here = Split-Path -Parent $bin
@@ -28,6 +30,11 @@ if (Test-Path $ini) {
         if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "${ini}: not an option: $line" }
         $opt[$k] = $v
     }
+}
+foreach ($kv in @($Set -split ';' | Where-Object { $_.Trim() })) {
+    $k, $v = $kv -split '=', 2 | ForEach-Object { $_.Trim().ToLowerInvariant() }
+    if ($null -eq $v -or -not $opt.ContainsKey($k)) { throw "-Set: not an option: $kv" }
+    $opt[$k] = $v
 }
 if ($opt['frame_rate'] -notin 'default', '30', '40', '60') {
     throw "${ini}: frame_rate is default, 30, 40 or 60, not $($opt['frame_rate'])"
@@ -216,6 +223,10 @@ if ($opt['buffer_ahead'] -eq 'on') { $env:LARP_BUFFER_AHEAD = '1' }
 if ($opt['send_as_prepared'] -eq 'report') { $env:LARP_SEND_AS_PREPARED = 'report' }
 if ($opt['send_as_prepared'] -eq 'on') { $env:LARP_SEND_AS_PREPARED = '1' }
 if ($opt['pipeline_background_threads'] -ne 'default') { $env:LARP_PIPELINE_BACKGROUND_THREADS = $opt['pipeline_background_threads'] }
+if ($InputScript) {
+    if (-not (Test-Path -LiteralPath $InputScript)) { throw "-InputScript: no file $InputScript" }
+    $env:LARP_INPUT_SCRIPT = (Resolve-Path -LiteralPath $InputScript).Path
+}
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
