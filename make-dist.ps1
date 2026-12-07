@@ -56,6 +56,9 @@ Set-Content (Join-Path $Out 'BUILD.txt') -Encoding utf8 -Value @(
     '(from foolery-larp, off by default, report modes), the wheel no longer changes launcher choices,'
     'distant detail preset (foolery-larp Far LODs), Foolery Larp''s launcher window with every hybrid option,'
     'benchmark after Jaxe''s Tune (launcher page 05). launcher-classic.cmd: the plain launcher.'
+    'larp-amd 4.6 fixes: render targets of a frame reset are let go, 8 GB auto stream budget, map/pause-menu stream'
+    'loan, FSR FG pacer-only presents, XeSS FG tag fix (issue 339), AMD compile cap when unset, async/audio/sparse'
+    'fixes; swap_buffers option (2 by default here, 4.6 uses 3). 4.6 shader changes left out (cache kept).'
     'Shader translation identical to larp-amd 4.5.1 (same translator digests): its cache stays valid.'
 )
 Write-Host "dist: $Out"

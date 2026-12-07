@@ -640,11 +640,12 @@ $g = New-Grid $card
 Add-Choice $g 'gpu_debug' 'GPU crash data' @(@('On (default)', 'on'), @('Off', 'off')) (Get-Opt 'gpu_debug' 'on') 'Lets the crash fix learn after a "device removed" and names the cause in the log. Costs no measurable fps.' $pg
 Add-Choice $g 'heap_first_lane' 'RX 6000 crash fix' @(@('Auto (on for RX 6000)', 'default'), @('On', 'on'), @('Off', 'off')) (Get-Opt 'heap_first_lane' 'default') 'Keep Auto. A change builds all shaders again (20 to 30 minutes).' $pg
 Add-Choice $g 'wave_lanes' 'Shader wave width' @(@('Auto', 'default'), @('32', '32'), @('64', '64')) (Get-Opt 'wave_lanes' 'default') 'A change builds all shaders again.' $pg
-Add-Choice $g 'compile_threads' 'Shader build threads' @(@('Default (3/4 of the CPU)', 'default'), @('Max (all of the CPU)', 'max')) (Get-Opt 'compile_threads' 'default') '' $pg
+Add-Choice $g 'compile_threads' 'Shader build threads' @(@('Max (all of the CPU, default)', 'max'), @('Fewer (3/4 of the CPU, at most 8 on AMD)', 'default')) (Get-Opt 'compile_threads' 'max') 'Fewer only if the first shader build crashes the driver.' $pg
 $card = New-Card $b 'PIPELINES & CPU'
 $g = New-Grid $card
 Add-Choice $g 'pipeline_wait' 'Pipeline wait' @(@('Full (always right)', 'full'), @('8 ms (smoother)', '8'), @('4 ms (smoothest)', '4')) (Get-Opt 'pipeline_wait' 'full') 'Short stutters while driving: try 8 ms. Something can be missing for one frame.' $pg
 Add-Choice $g 'pipeline_hold' 'Start waits for' @(@('All shaders (default)', 'all'), @('Only those used before (faster)', 'drawn')) (Get-Opt 'pipeline_hold' 'all') 'Faster to the menu; the rest is built while you play.' $pg
+Add-Choice $g 'swap_buffers' 'Swap chain buffers' @(@('2 (default, least lag)', '2'), @('3 (evener when the GPU is the limit)', '3')) (Get-Opt 'swap_buffers' '2') 'larp-amd 4.6 uses 3: smoother frame times at full GPU load, up to one frame more input lag.' $pg
 Add-Choice $g 'cpu_cores' 'CPU cores' @(@('Fast cores (default)', 'fast'), @('Free (Windows decides)', 'free')) (Get-Opt 'cpu_cores' 'fast') 'Intel CPUs with E-cores and stutter: try Free.' $pg
 $card = New-Card $b 'FRAME GENERATION & ANTI-ALIASING'
 $g = New-Grid $card
@@ -736,7 +737,7 @@ function Save-Choices {
     $values = [ordered]@{}
     foreach ($k in 'heap_first_lane', 'wave_lanes', 'fsr_fg_version', 'gpu_debug', 'pipeline_wait', 'cpu_cores', 'compile_threads',
         'pipeline_hold', 'fg_proxy', 'game_taa', 'prompts', 'frame_pacing', 'fsr_version', 'async_saves', 'effects_preset',
-        'lighting_preset', 'distant_preset', 'buffer_ahead', 'send_as_prepared') { $values[$k] = V $k }
+        'lighting_preset', 'distant_preset', 'buffer_ahead', 'send_as_prepared', 'swap_buffers') { $values[$k] = V $k }
     $values['xess_fg'] = if ($fgPick -match '^xess([234])$') { $Matches[1] } else { 'off' }
     Write-Options $values
     # options.ini no longer fixes what the game's settings hold (it would win over F10 and this window).

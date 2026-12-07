@@ -21,7 +21,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default'; cache_dir = 'default'; effects_preset = 'off'; lighting_preset = 'off'; distant_preset = 'off'; buffer_ahead = 'off'; send_as_prepared = 'off' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'max'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default'; cache_dir = 'default'; effects_preset = 'off'; lighting_preset = 'off'; distant_preset = 'off'; buffer_ahead = 'off'; send_as_prepared = 'off'; swap_buffers = '2' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -62,6 +62,9 @@ if ($opt['cpu_cores'] -notin 'fast', 'free', 'title') {
 }
 if ($opt['compile_threads'] -notmatch '^(default|low|medium|high|max|[1-9]|[12][0-9]|3[0-2])$') {
     throw "${ini}: compile_threads is default, max or a number from 1 to 32, not $($opt['compile_threads'])"
+}
+if ($opt['swap_buffers'] -notin 'default', '2', '3', '4') {
+    throw "${ini}: swap_buffers is default, 2, 3 or 4, not $($opt['swap_buffers'])"
 }
 if ($opt['leave_out'] -notmatch '^(none|[0-9a-f]{16}(,[0-9a-f]{16})*)$') {
     throw "${ini}: leave_out is none or shader hashes of 16 hex digits separated by commas, not $($opt['leave_out'])"
@@ -192,6 +195,7 @@ if ($opt['gpu_debug'] -eq 'on') { $env:LARP_D3D12_DRED = '1' }
 if ($opt['pipeline_wait'] -ne 'full') { $env:LARP_PIPELINE_WAIT_MS = $opt['pipeline_wait'] }
 if ($opt['cpu_cores'] -ne 'fast') { $env:LARP_CORES = $opt['cpu_cores'] }
 if ($opt['compile_threads'] -ne 'default') { $env:LARP_PRELOAD_THREADS = $opt['compile_threads'] }
+if ($opt['swap_buffers'] -ne 'default') { $env:LARP_SWAP_BUFFERS = $opt['swap_buffers'] }
 if ($opt['leave_out'] -ne 'none') { $env:LARP_LEAVE_OUT = $opt['leave_out'] }
 if ($opt['fg_hudless'] -eq 'off') { $env:LARP_FG_HUDLESS = '0' }
 if ($opt['heap_nonuniform'] -ne 'default') { $env:LARP_HEAP_NONUNIFORM = $opt['heap_nonuniform'] }
