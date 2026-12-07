@@ -1,0 +1,1 @@
+larp.exe built 2026-12-06 from github.com/iceboerg00/larp-amd, tag v2026.12.06-amd-4.5.1, commit f074d77 (4.5 d4dbf22 + gamingwithhomie/larp v1.1.12-amd RX 6000, water and shadow shader fixes + borderless, bindings.ini and FSR 3.1 fixes, native upscaler mode, card windows kept as in 4.4; Windows x64, Rust 1.98.1, MSVC)
