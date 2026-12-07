@@ -6,12 +6,22 @@
 # hybrid starts where 4.5.1 left off and never writes into 4.5.1's saves. -CacheDir is written into dist's
 # options.ini as cache_dir, so the hybrid uses 4.5.1's shader and pipeline cache (same translator) instead of
 # building every shader again.
+# Machine-specific defaults (not in git): make-dist.local.ps1 beside this script may set $IcePackage and
+# $CacheDir, e.g.  $IcePackage = 'D:\Games\Larp'  and  $CacheDir = 'D:\Games\Larp\cache'.
 param(
-    [string]$IcePackage = '<larp-amd 4.5.1 folder>',
-    [string]$CacheDir = '<larp-amd 4.5.1 folder>\cache',
+    [string]$IcePackage = '',
+    [string]$CacheDir = '',
     [string]$Out = (Join-Path $PSScriptRoot 'dist\Larp')
 )
 $ErrorActionPreference = 'Stop'
+$local = Join-Path $PSScriptRoot 'make-dist.local.ps1'
+if (Test-Path $local) {
+    $given = @{ IcePackage = $IcePackage; CacheDir = $CacheDir }
+    . $local
+    if ($given.IcePackage) { $IcePackage = $given.IcePackage }
+    if ($given.CacheDir) { $CacheDir = $given.CacheDir }
+}
+if (-not $IcePackage) { throw 'no larp-amd 4.5.1 package: pass -IcePackage <folder> or set it in make-dist.local.ps1' }
 $repo = $PSScriptRoot
 $exe = Join-Path $repo 'source\target\release\larp.exe'
 if (-not (Test-Path $exe)) { throw "no $exe : run cargo build --release -p larp in source\ first" }

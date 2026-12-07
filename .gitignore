@@ -1,3 +1,5 @@
 /source/target/
 /dist/
 **/*.rs.bk
+/make-dist.local.ps1
+/*.log
