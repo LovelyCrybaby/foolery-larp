@@ -452,6 +452,169 @@ $zip.Add_Click({
 })
 $form.Controls.Add($zip)
 
+# --- Export settings: every option of the in-game menu (F10), `default` included, in one file ---
+# The file is a complete settings.ini: copied over data\7952987A\settings.ini it gives these settings back
+# (larp reads its [picture] and [untested] sections; comments are ignored). The lines of options.ini go at
+# the end as comments, so the file stays a valid settings file. Every option, in the menu's order, from
+# larp-game's settings table (crates\larp-game\src\settings.rs): key, page, label, values.
+$f10Options = @(
+    ,@('language', 'picture', 'Language', 'en, de, fr, pl, tr, zh-CN, zh-TW')
+    ,@('resolution', 'picture', 'Resolution', '3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720')
+    ,@('frame_rate', 'picture', 'Frame-rate cap', '30, 40, 60')
+    ,@('upscaler', 'picture', 'Upscaler', 'off, dlss, fsr')
+    ,@('upscaler_mode', 'picture', 'Upscaler mode', 'native, quality, balanced, performance, ultra performance')
+    ,@('upscaler_sharpening', 'picture', 'Upscaler sharpening', 'off, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1')
+    ,@('exposure', 'picture', 'Exposure (EV)', '-2.0, -1.5, -1.0, -0.75, -0.5, -0.25, 0.0, +0.25, +0.5, +0.75, +1.0, +1.5, +2.0')
+    ,@('borderless', 'picture', 'Borderless fullscreen', 'off, on')
+    ,@('frame_generation', 'picture', 'Frame generation', 'off, 2x, 3x, 4x')
+    ,@('frame_generator', 'picture', 'Frame generator', 'dlss, fsr')
+    ,@('reflex', 'picture', 'NVIDIA Reflex', 'off, on, boost')
+    ,@('antilag2', 'picture', 'AMD Anti-Lag 2', 'off, on')
+    ,@('texture_detail', 'picture', 'Texture detail', 'full, 1 level down, 2 levels down')
+    ,@('first_person', 'picture', 'First-person view', 'off, on')
+    ,@('darner_mouse', 'picture', 'Mouse and keyboard (Darner)', 'off, on')
+    ,@('scaling_mode', 'picture', 'Render scale (title''s)', '1/1, 1/2, 2/3, 3/4, 4/5, 5/6, 7/8, 9/10, 11/12, 14/15, 29/30')
+    ,@('taa', 'picture', 'Temporal anti-aliasing', '0, 1, 2')
+    ,@('motion_blur', 'picture', 'Motion blur', 'off, on')
+    ,@('motion_blur_limit', 'picture', 'Motion blur limit', '4, 8, 12, 16, 24, 32')
+    ,@('motion_blur_scale', 'picture', 'Motion blur scale', '0.25, 0.5, 0.75, 1, 1.5, 2')
+    ,@('gamma', 'picture', 'Gamma', '0 to 30')
+    ,@('sync_interval', 'picture', 'Sync interval', '1, 2, 3, 4')
+    ,@('desired_fps', 'untested', 'Desired frame rate', '30, 40, 60')
+    ,@('directional_shadow_quality', 'untested', 'Sun shadow quality', 'low, medium, high, ultra')
+    ,@('global_illumination_quality', 'untested', 'Global illumination quality', 'low, medium, high, ultra')
+    ,@('graphics_quality_preset', 'untested', 'Graphics quality preset', '0, 1, 2, 3')
+    ,@('lighting_quality', 'untested', 'Lighting quality', 'low, medium, high, ultra')
+    ,@('local_shadow_quality', 'untested', 'Local shadow quality', 'low, medium, high, ultra')
+    ,@('mirror_quality', 'untested', 'Mirror quality', 'low, medium, high, ultra')
+    ,@('particle_quality', 'untested', 'Particle quality', 'low, medium, high, ultra')
+    ,@('reflection_quality', 'untested', 'Reflection quality', 'low, medium, high, ultra')
+    ,@('subsurface_scatter_quality', 'untested', 'Subsurface scattering', 'low, medium, high, ultra')
+    ,@('tessellation', 'untested', 'Tessellation', 'low, medium, high, ultra')
+    ,@('texture_quality', 'untested', 'Texture quality', 'low, medium, high, ultra')
+    ,@('volumetrics_quality', 'untested', 'Volumetrics quality', 'low, medium, high, ultra')
+    ,@('water_quality', 'untested', 'Water quality', 'low, medium, high, ultra')
+    ,@('async_compute_enabled', 'untested', 'Asynchronous compute', 'off, on')
+    ,@('alpha_transmission', 'untested', 'Light through thin surfaces', 'low, medium, high, ultra')
+    ,@('bvh_quality', 'untested', 'Ray-tracing structure quality', 'low, medium, high, ultra')
+    ,@('damage_models_enabled', 'untested', 'Damage models', 'off, on')
+    ,@('decal_quality', 'untested', 'Decal quality', 'low, medium, high, ultra')
+    ,@('decoration_resolution_shift', 'untested', 'Decoration texture shift', '0, 1, 2, 3')
+    ,@('deepsurface_quality', 'untested', 'Deep surface quality', 'low, medium, high, ultra')
+    ,@('directional_screen_space_shadow_quality', 'untested', 'Sun screen-space shadows', '0, 1, 2, 3')
+    ,@('fur_display_quality', 'untested', 'Fur display quality', 'low, medium, high, ultra')
+    ,@('grass_lod', 'untested', 'Grass detail distance', '0.25, 0.5, 0.75, 1, 1.5, 2, 4')
+    ,@('hair_gpu_memory_budget', 'untested', 'Hair memory budget', 'low, medium, high, ultra')
+    ,@('hair_simulation_quality', 'untested', 'Hair simulation quality', 'low, medium, high, ultra')
+    ,@('lod_scale', 'untested', 'Object detail distance', '0.25, 0.5, 0.75, 1, 1.5, 2, 4')
+    ,@('tex_lod_scale_global', 'untested', 'Texture distance, all', '0.25, 0.5, 0.75, 1, 1.5, 2, 4')
+    ,@('tex_lod_scale_mat_high', 'untested', 'Texture distance, high mat.', '0.0625, 0.125, 0.1875, 0.25, 0.375, 0.5, 1')
+    ,@('tex_lod_scale_mat_med', 'untested', 'Texture distance, medium mat.', '0.125, 0.25, 0.375, 0.5, 0.75, 1, 2')
+    ,@('tex_lod_scale_mat_low', 'untested', 'Texture distance, low mat.', '0.25, 0.5, 0.75, 1, 1.5, 2, 4')
+    ,@('tex_lod_scale_buildings', 'untested', 'Texture distance, buildings', '0.25, 0.5, 0.75, 1, 1.5, 2, 4')
+    ,@('tex_lod_scale_objects', 'untested', 'Texture distance, objects', '0.25, 0.5, 0.75, 1, 1.5, 2, 4')
+    ,@('tex_lod_scale_hd', 'untested', 'Texture distance, HD models', '0.25, 0.5, 0.75, 1, 1.5, 2, 4')
+    ,@('tex_lod_scale_orphan_hd', 'untested', 'Texture distance, lone HD', '0.25, 0.5, 0.75, 1, 1.5, 2, 4')
+    ,@('tex_lod_scale_lod', 'untested', 'Texture distance, distant', '0.5, 1, 1.5, 2, 3, 4, 8')
+    ,@('tex_lod_scale_slod1', 'untested', 'Texture distance, far 1', '1, 2, 3, 4, 6, 8, 16')
+    ,@('tex_lod_scale_slod2', 'untested', 'Texture distance, far 2', '2, 4, 6, 8, 12, 16, 32')
+    ,@('tex_lod_scale_slod3', 'untested', 'Texture distance, far 3', '4, 8, 12, 16, 24, 32, 64')
+    ,@('tex_lod_scale_slod4', 'untested', 'Texture distance, far 4', '8, 16, 24, 32, 48, 64, 128')
+    ,@('small_cull_threshold', 'untested', 'Small object cull size', '0, 0.5, 1, 2, 4')
+    ,@('max_tex_upgrades_per_frame', 'untested', 'Texture upgrades a frame', '1, 2, 5, 10, 20, 40')
+    ,@('texture_streaming_quality', 'untested', 'Texture streaming quality', 'low, medium, high, ultra')
+    ,@('lens_flares_screen_res_div_exponent', 'untested', 'Lens flare resolution shift', '0, 1, 2, 3, 4')
+    ,@('ped_max_texture_quality', 'untested', 'People texture limit', 'low, medium, high, ultra')
+    ,@('ped_prop_max_texture_quality', 'untested', 'People props texture limit', 'low, medium, high, ultra')
+    ,@('pom_quality', 'untested', 'Parallax occlusion quality', 'low, medium, high, ultra')
+    ,@('rt_directional_shadows', 'untested', 'Ray-traced sun shadows', 'low, medium, high, ultra')
+    ,@('rt_local_shadows', 'untested', 'Ray-traced local shadows', 'low, medium, high, ultra')
+    ,@('rt_lod_light_shadows', 'untested', 'Ray-traced distant lights', 'off, on')
+    ,@('rt_dynamic_shadows', 'untested', 'Ray-traced moving shadows', 'off, on')
+    ,@('shadow_alpha_shadow_quality', 'untested', 'See-through shadow quality', 'low, medium, high, ultra')
+    ,@('shadow_alpha_tinted_shadows', 'untested', 'Tinted see-through shadows', 'off, on')
+    ,@('shadow_grass_shadows', 'untested', 'Grass shadows', 'low, medium, high, ultra')
+    ,@('shadow_long_shadows', 'untested', 'Long shadows', 'off, on')
+    ,@('shadow_particle_shadows', 'untested', 'Particle shadows', 'off, on')
+    ,@('shadow_soft_shadows', 'untested', 'Soft shadows', 'low, medium, high, ultra')
+    ,@('sharpen_intensity', 'untested', 'Sharpening strength (adv.)', '0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2')
+    ,@('ssro_sample_count', 'untested', 'Screen-space samples', '1, 2, 4, 8')
+    ,@('transfer_queues_enabled', 'untested', 'Transfer queues', 'off, on')
+    ,@('tree_quality', 'untested', 'Tree quality', 'low, medium, high, ultra')
+    ,@('tree_tessellation_enabled', 'untested', 'Tree tessellation', 'off, on')
+    ,@('imposter_quality', 'untested', 'Imposter quality', 'low, medium, high, ultra')
+    ,@('vehicle_lod_bias', 'untested', 'Vehicle detail bias', '-1, -0.5, 0, 0.5, 1')
+    ,@('vehicle_max_texture_quality', 'untested', 'Vehicle texture limit', 'low, medium, high, ultra')
+    ,@('vehicle_hd_count', 'untested', 'High-detail vehicles', '0, 1, 2, 3, 4, 6, 8')
+    ,@('volumetrics_lighting_quality', 'untested', 'Volumetric lighting quality', 'low, medium, high, ultra')
+    ,@('volumetrics_raymarch_resolution_unclamped', 'untested', 'Volumetric full resolution', 'off, on')
+    ,@('water_lighting_quality', 'untested', 'Water lighting quality', 'low, medium, high, ultra')
+    ,@('water_reflection_res_x', 'untested', 'Water reflection width', '256, 512, 1024, 2048')
+    ,@('water_reflection_res_y', 'untested', 'Water reflection height', '128, 256, 512, 1024')
+    ,@('water_reflection_ssr', 'untested', 'Water screen-space reflection', 'off, on')
+    ,@('water_simulation_quality', 'untested', 'Water simulation quality', 'low, medium, high, ultra')
+    ,@('water_surface_wave_sim_quality', 'untested', 'Water wave simulation', 'low, medium, high, ultra')
+    ,@('water_tessellation_quality', 'untested', 'Water tessellation', 'low, medium, high, ultra')
+    ,@('weapon_max_texture_quality', 'untested', 'Weapon texture limit', 'low, medium, high, ultra')
+    ,@('world_height_shadow_quality', 'untested', 'Height-map shadow quality', '0, 1, 2, 3')
+    ,@('map_msaa', 'untested', 'Map multisampling', 'off, on')
+    ,@('vrs_enabled', 'untested', 'Variable-rate shading', 'off, on')
+    ,@('timecycle_quality', 'untested', 'Time-of-day quality', 'low, medium, high, ultra')
+    ,@('manual_mip_bias', 'untested', 'Texture level bias', '-2, -1, -0.5, 0, 0.5, 1')
+)
+
+function Export-Settings {
+    # What the window shows is what is exported: its choices are saved first, as Save does.
+    Save-Choices
+    $pick = New-Object System.Windows.Forms.SaveFileDialog
+    $pick.Title = 'Export settings'
+    $pick.Filter = 'Settings (*.ini)|*.ini|All files (*.*)|*.*'
+    $pick.FileName = 'larp-settings-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '.ini'
+    $pick.InitialDirectory = $Root
+    if ($pick.ShowDialog() -ne 'OK') { return }
+    $now = Read-Settings
+    $known = @{}
+    $out = [System.Collections.Generic.List[string]]::new()
+    $out.Add("; larp settings, exported by the launcher on $(Get-Date -Format 'yyyy-MM-dd HH:mm').")
+    $out.Add("; Graphics card: $gpu" + $(if ($driver) { " (driver $driver)" } else { '' }))
+    $out.Add("; Every option of the in-game menu (F10), $($f10Options.Count) in all; default = the game's own value.")
+    $out.Add('; To use it: with the game closed, copy this file over data\7952987A\settings.ini in the larp folder.')
+    foreach ($page in 'picture', 'untested') {
+        $out.Add('')
+        $out.Add("[$page]")
+        foreach ($o in @($f10Options | Where-Object { $_[1] -eq $page })) {
+            $k = $o[0]
+            $known[$k] = $true
+            $v = if ($now.ContainsKey($k)) { $now[$k] } else { 'default' }
+            $out.Add("; $($o[2]). Values: default, $($o[3])")
+            $out.Add("$k = $v")
+        }
+    }
+    # Keys of settings.ini this launcher does not know (a newer larp.exe): kept, as comments.
+    $extra = @($now.Keys | Where-Object { -not $known.ContainsKey($_) } | Sort-Object)
+    if ($extra.Count) {
+        $out.Add('')
+        $out.Add('; In settings.ini but not known to this launcher (copy them back without "; " if your larp has them):')
+        foreach ($k in $extra) { $out.Add("; $k = $($now[$k])") }
+    }
+    $launcherOpts = Read-Options
+    $out.Add('')
+    $out.Add('; options.ini (the launcher''s Troubleshooting tab and the switches for larp.exe), as comments:')
+    $out.Add('; to use them, put these lines into options.ini without the leading "; ".')
+    foreach ($k in @($launcherOpts.Keys | Sort-Object)) { $out.Add("; $k = $($launcherOpts[$k])") }
+    [IO.File]::WriteAllLines($pick.FileName, [string[]]$out, (New-Object System.Text.UTF8Encoding($false)))
+    Start-Process explorer.exe "/select,`"$($pick.FileName)`""
+}
+
+$export = New-Object System.Windows.Forms.Button
+$export.Text = 'Export settings'
+$export.Location = New-Object System.Drawing.Point(296, $y)
+$export.Size = New-Object System.Drawing.Size(118, 30)
+$export.Add_Click({
+    try { Export-Settings } catch { [System.Windows.Forms.MessageBox]::Show("Export: $($_.Exception.Message)", 'larp-amd') | Out-Null }
+})
+$form.Controls.Add($export)
+
 $form.AcceptButton = $start
 $form.Add_Shown({ $form.Activate() })
 $form.ClientSize = New-Object System.Drawing.Size(640, ($y + 44))
