@@ -320,12 +320,15 @@ $cFsr = Add-Choice 'FSR upscaler version' $fsrs (Index-Of $fsrs (Get-Opt 'fsr_ve
 $saveModes = @(@('In the background (default: no stop at autosaves)', 'on'), @('On the game''s thread (as larp-amd 4.5)', 'off'))
 $cSaves = Add-Choice 'Game saves' $saveModes (Index-Of $saveModes (Get-Opt 'async_saves' 'on')) ''
 
-# Hybrid V2 (options.ini effects_preset, lighting_preset, buffer_ahead, send_as_prepared).
+# Hybrid V2 (options.ini effects_preset, lighting_preset, distant_preset, buffer_ahead, send_as_prepared).
 $effects = @(@('Off (the game''s values and F10)', 'off'), @('Balanced (lighter effects, close look)', 'balanced'), @('Performance (cheapest effects)', 'performance'))
 $cEffects = Add-Choice 'Effects preset' $effects (Index-Of $effects (Get-Opt 'effects_preset' 'off')) 'Screen-space samples, parallax, tessellation, particle and grass shadows. What you set in F10 wins.'
 
 $lightings = @(@('Off (the game''s values and F10)', 'off'), @('Reduced (moving and local RT shadows off)', 'reduced'), @('Minimal (also RT sun shadows, GI low)', 'minimal'))
 $cLighting = Add-Choice 'Ray tracing preset' $lightings (Index-Of $lightings (Get-Opt 'lighting_preset' 'off')) 'Ray-traced shadows and global illumination. What you set in F10 wins.'
+
+$distants = @(@('Off (the game''s values and F10)', 'off'), @('Balanced (small far objects culled, imposters medium)', 'balanced'), @('Performance (also object and grass distance lower)', 'performance'))
+$cDistant = Add-Choice 'Distant detail' $distants (Index-Of $distants (Get-Opt 'distant_preset' 'off')) 'Culls small objects and lowers far detail: fewer draws in dense areas. What you set in F10 wins.'
 
 $aheads = @(@('Off (default)', 'off'), @('Measure only (logs what it would save)', 'report'), @('On (experimental)', 'on'))
 $cAhead = Add-Choice 'Buffer copies ahead' $aheads (Index-Of $aheads (Get-Opt 'buffer_ahead' 'off')) 'Makes buffer copies on a worker before draws need them, against draw-time stalls.'
@@ -401,6 +404,7 @@ function Save-Choices {
         async_saves     = $saveModes[$cSaves.SelectedIndex][1]
         effects_preset  = $effects[$cEffects.SelectedIndex][1]
         lighting_preset = $lightings[$cLighting.SelectedIndex][1]
+        distant_preset  = $distants[$cDistant.SelectedIndex][1]
         buffer_ahead    = $aheads[$cAhead.SelectedIndex][1]
         send_as_prepared = $sends[$cSend.SelectedIndex][1]
     }

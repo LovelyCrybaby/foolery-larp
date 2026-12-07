@@ -247,9 +247,35 @@ const LIGHTING_MINIMAL: &[(&str, &str)] = &[
     ("global_illumination_quality", "low"),
 ];
 
-/// The preset values asked for by `effects` and `lighting` (the variables' texts), in order:
+/// `LARP_DISTANT_PRESET` (launcher: Distant detail; foolery-larp's "Distant Detail (Far LODs)"):
+/// small objects culled sooner, imposters and far texture distances lowered, distant lights'
+/// ray-traced shadows off. Fewer draws far away, where the frame rate fell with the draw count.
+const DISTANT_BALANCED: &[(&str, &str)] = &[
+    ("small_cull_threshold", "0.5"),
+    ("rt_lod_light_shadows", "off"),
+    ("tex_lod_scale_lod", "0.5"),
+    ("imposter_quality", "medium"),
+];
+const DISTANT_PERFORMANCE: &[(&str, &str)] = &[
+    ("lod_scale", "0.75"),
+    ("grass_lod", "0.5"),
+    ("small_cull_threshold", "1"),
+    ("rt_lod_light_shadows", "off"),
+    ("tex_lod_scale_lod", "0.5"),
+    ("tex_lod_scale_slod1", "1"),
+    ("tex_lod_scale_slod2", "2"),
+    ("tex_lod_scale_slod3", "4"),
+    ("tex_lod_scale_slod4", "8"),
+    ("imposter_quality", "low"),
+];
+
+/// The preset values asked for by `effects`, `lighting` and `distant` (the variables' texts), in order:
 /// a key both name takes the later one's value.
-fn preset_values(effects: Option<&str>, lighting: Option<&str>) -> Vec<(&'static str, &'static str)> {
+fn preset_values(
+    effects: Option<&str>,
+    lighting: Option<&str>,
+    distant: Option<&str>,
+) -> Vec<(&'static str, &'static str)> {
     let effects: &[(&str, &str)] = match effects.map(str::trim) {
         Some(t) if t.eq_ignore_ascii_case("balanced") => EFFECTS_BALANCED,
         Some(t) if t.eq_ignore_ascii_case("performance") => EFFECTS_PERFORMANCE,
@@ -260,7 +286,12 @@ fn preset_values(effects: Option<&str>, lighting: Option<&str>) -> Vec<(&'static
         Some(t) if t.eq_ignore_ascii_case("minimal") => LIGHTING_MINIMAL,
         _ => &[],
     };
-    effects.iter().chain(lighting).copied().collect()
+    let distant: &[(&str, &str)] = match distant.map(str::trim) {
+        Some(t) if t.eq_ignore_ascii_case("balanced") => DISTANT_BALANCED,
+        Some(t) if t.eq_ignore_ascii_case("performance") => DISTANT_PERFORMANCE,
+        _ => &[],
+    };
+    effects.iter().chain(lighting).chain(distant).copied().collect()
 }
 
 /// Puts the presets' values into this run's options the file leaves at default; the lines
@@ -268,9 +299,10 @@ fn preset_values(effects: Option<&str>, lighting: Option<&str>) -> Vec<(&'static
 fn apply_presets(opts: &mut [Opt]) -> Vec<String> {
     let effects = std::env::var("LARP_EFFECTS_PRESET").ok();
     let lighting = std::env::var("LARP_LIGHTING_PRESET").ok();
+    let distant = std::env::var("LARP_DISTANT_PRESET").ok();
     let mut applied = Vec::new();
     let mut kept = Vec::new();
-    for (key, value) in preset_values(effects.as_deref(), lighting.as_deref()) {
+    for (key, value) in preset_values(effects.as_deref(), lighting.as_deref(), distant.as_deref()) {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else { continue };
         if o.wanted.is_some() || o.env.is_some() {
             kept.push(key);
@@ -285,9 +317,10 @@ fn apply_presets(opts: &mut [Opt]) -> Vec<String> {
     let mut lines = Vec::new();
     if !applied.is_empty() {
         lines.push(format!(
-            "presets (effects={}, lighting={}): {}",
+            "presets (effects={}, lighting={}, distant={}): {}",
             effects.as_deref().unwrap_or("off"),
             lighting.as_deref().unwrap_or("off"),
+            distant.as_deref().unwrap_or("off"),
             applied.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(", ")
         ));
     }
@@ -1031,15 +1064,15 @@ mod tests {
     #[test]
     fn preset_values_are_values_of_their_options() {
         for (effects, lighting) in [("balanced", "reduced"), ("performance", "minimal")] {
-            let values = preset_values(Some(effects), Some(lighting));
+            let values = preset_values(Some(effects), Some(lighting), Some(effects));
             assert!(!values.is_empty());
             for (key, value) in values {
                 let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("no option {key}"));
                 assert!(matches!(parse(s, value), Some(Some(_))), "{key} = {value}");
             }
         }
-        assert!(preset_values(None, None).is_empty());
-        assert!(preset_values(Some("off"), Some("default")).is_empty());
+        assert!(preset_values(None, None, None).is_empty());
+        assert!(preset_values(Some("off"), Some("default"), Some("off")).is_empty());
     }
 
 }

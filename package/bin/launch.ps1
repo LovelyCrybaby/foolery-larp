@@ -19,7 +19,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default'; cache_dir = 'default'; effects_preset = 'off'; lighting_preset = 'off'; buffer_ahead = 'off'; send_as_prepared = 'off' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default'; cache_dir = 'default'; effects_preset = 'off'; lighting_preset = 'off'; distant_preset = 'off'; buffer_ahead = 'off'; send_as_prepared = 'off' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -122,6 +122,9 @@ if ($opt['effects_preset'] -notin 'off', 'balanced', 'performance') {
 if ($opt['lighting_preset'] -notin 'off', 'reduced', 'minimal') {
     throw "${ini}: lighting_preset is off, reduced or minimal, not $($opt['lighting_preset'])"
 }
+if ($opt['distant_preset'] -notin 'off', 'balanced', 'performance') {
+    throw "${ini}: distant_preset is off, balanced or performance, not $($opt['distant_preset'])"
+}
 if ($opt['buffer_ahead'] -notin 'off', 'report', 'on') {
     throw "${ini}: buffer_ahead is off, report or on, not $($opt['buffer_ahead'])"
 }
@@ -207,6 +210,7 @@ if ($opt['fsr_version'] -ne 'default') { $env:LARP_FSR_VERSION = $opt['fsr_versi
 if ($opt['async_saves'] -eq 'off') { $env:LARP_ASYNC_SAVES = '0' }
 if ($opt['effects_preset'] -ne 'off') { $env:LARP_EFFECTS_PRESET = $opt['effects_preset'] }
 if ($opt['lighting_preset'] -ne 'off') { $env:LARP_LIGHTING_PRESET = $opt['lighting_preset'] }
+if ($opt['distant_preset'] -ne 'off') { $env:LARP_DISTANT_PRESET = $opt['distant_preset'] }
 if ($opt['buffer_ahead'] -eq 'report') { $env:LARP_BUFFER_AHEAD = 'report' }
 if ($opt['buffer_ahead'] -eq 'on') { $env:LARP_BUFFER_AHEAD = '1' }
 if ($opt['send_as_prepared'] -eq 'report') { $env:LARP_SEND_AS_PREPARED = 'report' }
