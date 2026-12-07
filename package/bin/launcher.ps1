@@ -563,11 +563,11 @@ Add-Choice $g 'upscaler_mode' 'Upscaler quality' @(@('Native (full resolution, u
 Add-Choice $g 'upscaler_sharpening' 'Sharpening' @(@('Off (default)', 'off'), @('0.2', '0.2'), @('0.4', '0.4'), @('0.6', '0.6'), @('0.8', '0.8'), @('1.0', '1')) (Get-Set 'upscaler_sharpening' 'off') '' $pg
 Add-Choice $g 'fsr_version' 'FSR upscaler version' @(@('Auto (FSR 3.1; FSR 4 on RX 9000)', 'default'), @('FSR 3.1', '3.1'), @('FSR 4 (fast on RX 9000 only)', '4'), @('The runtime''s newest', 'auto')) (Get-Opt 'fsr_version' 'default') 'FSR 4 runs a slower path on an RX 7000 or older: 3.1 leaves more GPU time.' $pg
 # Frame generation in one list: Intel XeSS (options.ini xess_fg, made at the start) or the game menu's FSR/DLSS.
-$fgs = @(@('Off (default: a steady frame rate without generated frames)', 'off'),
+$fgs = @(@('Off (a steady frame rate without generated frames, least input lag)', 'off'),
     @('FSR 2x', 'fsr2'), @('FSR 3x (where the card offers it; else 2x)', 'fsr3'), @('FSR 4x (where the card offers it; else 2x)', 'fsr4'),
     @('DLSS 2x (NVIDIA cards only)', 'dlss2'), @('DLSS 3x (NVIDIA RTX 50)', 'dlss3'), @('DLSS 4x (NVIDIA RTX 50)', 'dlss4'),
-    @('Intel XeSS 2x (failed on every frame on an RDNA 3 card)', 'xess2'), @('Intel XeSS 3x (Intel Arc; other cards show 2x)', 'xess3'), @('Intel XeSS 4x (Intel Arc; other cards show 2x)', 'xess4'))
-$fgNow = switch -Regex ((Get-Opt 'xess_fg' 'off')) {
+    @('Intel XeSS 2x (default, as larp-amd 4.6)', 'xess2'), @('Intel XeSS 3x (Intel Arc; other cards show 2x)', 'xess3'), @('Intel XeSS 4x (Intel Arc; other cards show 2x)', 'xess4'))
+$fgNow = switch -Regex ((Get-Opt 'xess_fg' '2')) {
     '^[234]$' { 'xess' + $_; break }
     default {
         $n = Get-Set 'frame_generation' 'off'
@@ -645,11 +645,11 @@ $card = New-Card $b 'PIPELINES & CPU'
 $g = New-Grid $card
 Add-Choice $g 'pipeline_wait' 'Pipeline wait' @(@('Full (always right)', 'full'), @('8 ms (smoother)', '8'), @('4 ms (smoothest)', '4')) (Get-Opt 'pipeline_wait' 'full') 'Short stutters while driving: try 8 ms. Something can be missing for one frame.' $pg
 Add-Choice $g 'pipeline_hold' 'Start waits for' @(@('All shaders (default)', 'all'), @('Only those used before (faster)', 'drawn')) (Get-Opt 'pipeline_hold' 'all') 'Faster to the menu; the rest is built while you play.' $pg
-Add-Choice $g 'swap_buffers' 'Swap chain buffers' @(@('2 (default, least lag)', '2'), @('3 (evener when the GPU is the limit)', '3')) (Get-Opt 'swap_buffers' '2') 'larp-amd 4.6 uses 3: smoother frame times at full GPU load, up to one frame more input lag.' $pg
+Add-Choice $g 'swap_buffers' 'Swap chain buffers' @(@('3 (default, as larp-amd 4.6)', '3'), @('2 (least input lag)', '2')) (Get-Opt 'swap_buffers' '3') '3: evener frame times at full GPU load. 2: up to one frame less input lag.' $pg
 Add-Choice $g 'cpu_cores' 'CPU cores' @(@('Fast cores (default)', 'fast'), @('Free (Windows decides)', 'free')) (Get-Opt 'cpu_cores' 'fast') 'Intel CPUs with E-cores and stutter: try Free.' $pg
 $card = New-Card $b 'FRAME GENERATION & ANTI-ALIASING'
 $g = New-Grid $card
-Add-Choice $g 'fg_proxy' 'Frame generation pacing' @(@('larp (default)', 'off'), @('AMD swap chain (less ghosting; stutter or flicker on some PCs)', 'on')) (Get-Opt 'fg_proxy' 'off') 'Only for FSR frame generation. Go back if it stutters, flickers or shows black frames.' $pg
+Add-Choice $g 'fg_proxy' 'Frame generation pacing' @(@('AMD swap chain (default, as larp-amd 4.6)', 'on'), @('larp (its pacer alone presents)', 'off')) (Get-Opt 'fg_proxy' 'on') 'Only for FSR frame generation. Stutter, flicker or black frames: try larp.' $pg
 Add-Choice $g 'fsr_fg_version' 'FSR frame generation version' @(@('Auto (3.1 with AMD''s swap chain)', 'default'), @('3.1', '3.1'), @('4.0 (RX 9000, untested)', '4.0')) (Get-Opt 'fsr_fg_version' 'default') '' $pg
 Add-Choice $g 'game_taa' 'Game''s anti-aliasing' @(@('Auto (off while FSR, XeSS or DLSS upscales)', 'auto'), @('Keep the game''s own', 'keep')) (Get-Opt 'game_taa' 'auto') 'Lights or shadows flicker: try Keep (a little softer picture).' $pg
 
