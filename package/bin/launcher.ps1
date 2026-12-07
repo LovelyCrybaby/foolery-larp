@@ -106,7 +106,7 @@ if (Test-Path $state) {
 
 # --- the window ---
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'larp-amd launcher'
+$form.Text = 'larp hybrid launcher'
 $form.StartPosition = 'CenterScreen'
 $form.FormBorderStyle = 'FixedDialog'
 $form.MaximizeBox = $false
@@ -216,12 +216,12 @@ $sharps = @(@('Off (default)', 'off'), @('0.2', '0.2'), @('0.4', '0.4'), @('0.6'
 $cSharp = Add-Choice 'Sharpening' $sharps (Index-Of $sharps (Get-Set 'upscaler_sharpening' 'off')) ''
 
 # Frame generation in one list: Intel XeSS (options.ini xess_fg, made at the start) or the game menu's FSR/DLSS.
-$fgs = @(, @('Intel XeSS 2x (default)', 'xess2'))
+$fgs = @(, @('Intel XeSS 2x (failed on every frame on an RDNA 3 card)', 'xess2'))
 $fgs += @(@('Intel XeSS 3x (Intel Arc; other cards show 2x)', 'xess3'), @('Intel XeSS 4x (Intel Arc; other cards show 2x)', 'xess4'))
 $fgs += @(@('FSR 2x', 'fsr2'), @('FSR 3x (where the card offers it; else 2x)', 'fsr3'), @('FSR 4x (where the card offers it; else 2x)', 'fsr4'))
 $fgs += @(@('DLSS 2x (NVIDIA cards only)', 'dlss2'), @('DLSS 3x (NVIDIA RTX 50)', 'dlss3'), @('DLSS 4x (NVIDIA RTX 50)', 'dlss4'))
-$fgs += , @('Off', 'off')
-$fgNow = switch -Regex ((Get-Opt 'xess_fg' '2')) {
+$fgs += , @('Off (default: a steady frame rate without generated frames)', 'off')
+$fgNow = switch -Regex ((Get-Opt 'xess_fg' 'off')) {
     '^[234]$' { 'xess' + $_; break }
     default {
         $n = Get-Set 'frame_generation' 'off'
@@ -297,6 +297,16 @@ $cThreads = Add-Choice 'Shader build threads' $threads (Index-Of $threads (Get-O
 $waves = @(@('Auto', 'default'), @('32', '32'), @('64', '64'))
 $cWave = Add-Choice 'Shader wave width' $waves (Index-Of $waves (Get-Opt 'wave_lanes' 'default')) ''
 
+# Hybrid options (options.ini frame_pacing, fsr_version, async_saves).
+$pacings = @(@('Even (default: frames one interval apart, no catch-up bursts)', 'even'), @('Grid (the clock''s ticks, as larp-amd 4.5)', 'grid'))
+$cPacing = Add-Choice 'Frame pacing' $pacings (Index-Of $pacings (Get-Opt 'frame_pacing' 'even')) 'Even keeps a 30 or 60 fps cap steady. Grid only to compare.'
+
+$fsrs = @(@('Auto (FSR 3.1; FSR 4 on RX 9000)', 'default'), @('FSR 3.1', '3.1'), @('FSR 4 (fast on RX 9000 only)', '4'), @('The runtime''s newest', 'auto'))
+$cFsr = Add-Choice 'FSR upscaler version' $fsrs (Index-Of $fsrs (Get-Opt 'fsr_version' 'default')) 'FSR 4 on an RX 7000 or older halves the frame rate at native resolution.'
+
+$saveModes = @(@('In the background (default: no stop at autosaves)', 'on'), @('On the game''s thread (as larp-amd 4.5)', 'off'))
+$cSaves = Add-Choice 'Game saves' $saveModes (Index-Of $saveModes (Get-Opt 'async_saves' 'on')) ''
+
 # --- Controls: the keys of bindings.ini (mouse and keyboard) ---
 $keysPage = New-Object System.Windows.Forms.TabPage; $keysPage.Text = 'Controls'
 [void]$tabs.TabPages.Add($keysPage)
@@ -360,6 +370,9 @@ function Save-Choices {
         xess_fg         = $(if ($fgPick -match '^xess([234])$') { $Matches[1] } else { 'off' })
         game_taa        = $taa[$cTaa.SelectedIndex][1]
         prompts         = $prompts[$cPrompts.SelectedIndex][1]
+        frame_pacing    = $pacings[$cPacing.SelectedIndex][1]
+        fsr_version     = $fsrs[$cFsr.SelectedIndex][1]
+        async_saves     = $saveModes[$cSaves.SelectedIndex][1]
     }
     Write-Options $values
     # options.ini no longer fixes what the game's settings hold (it would win over F10 and this tab).

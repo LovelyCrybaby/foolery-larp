@@ -19,7 +19,7 @@ if (-not (Test-Path $title)) { throw "no game at ${title}: run configure.cmd aga
 
 # options.ini: `key = value` lines, `;` starts a comment. A key left out keeps the value below.
 $ini = Join-Path $here 'options.ini'
-$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = '2'; game_taa = 'auto'; prompts = 'auto' }
+$opt = @{ frame_rate = 'default'; stream_budget = 'default'; wave_lanes = 'default'; darner_mouse = 'default'; fsr_fg_version = 'default'; gpu_debug = 'on'; mesh_counts = 'default'; heap_first_lane = 'default'; audio_gain = 'default'; audio_reverb = 'on'; byte_views = 'default'; shader_replace = 'on' ; pipeline_wait = 'full'; cpu_cores = 'fast'; compile_threads = 'default'; leave_out = 'none'; fg_hudless = 'off'; heap_nonuniform = 'default'; no_live_quads = 'default'; amd_leave_out = 'default'; defer_discards = 'off'; pipeline_hold = 'all'; fg_proxy = 'off'; antilag2 = 'menu'; xess_fg = 'off'; game_taa = 'auto'; prompts = 'auto'; frame_pacing = 'even'; fsr_version = 'default'; async_saves = 'on'; pipeline_background_threads = 'default' }
 if (Test-Path $ini) {
     foreach ($line in Get-Content $ini) {
         $t = ($line -replace '[;#].*$', '').Trim()
@@ -110,6 +110,18 @@ if ($opt['byte_views'] -notin 'default', 'off') {
 if ($opt['shader_replace'] -notin 'on', 'off') {
     throw "${ini}: shader_replace is on or off, not $($opt['shader_replace'])"
 }
+if ($opt['frame_pacing'] -notin 'even', 'grid') {
+    throw "${ini}: frame_pacing is even or grid, not $($opt['frame_pacing'])"
+}
+if ($opt['fsr_version'] -notin 'default', 'auto', '3.1', '4') {
+    throw "${ini}: fsr_version is default, auto, 3.1 or 4, not $($opt['fsr_version'])"
+}
+if ($opt['async_saves'] -notin 'on', 'off') {
+    throw "${ini}: async_saves is on or off, not $($opt['async_saves'])"
+}
+if ($opt['pipeline_background_threads'] -notmatch '^(default|[1-9]|[12][0-9]|3[0-2])$') {
+    throw "${ini}: pipeline_background_threads is default or a number from 1 to 32, not $($opt['pipeline_background_threads'])"
+}
 
 # Intel XeSS frame generation: Intel's own SDK release, fetched once into bin\xess when xess_fg asks for it
 # (pinned and checked against its SHA-256; not shipped: Intel's licence, and 77 MB). Only its two DLLs and the licence.
@@ -173,6 +185,10 @@ if ($opt['audio_gain'] -ne 'default') { $env:LARP_DSP_GAIN = $opt['audio_gain'] 
 if ($opt['audio_reverb'] -eq 'off') { $env:LARP_DSP_CONVOLVE = '0' }
 if ($opt['byte_views'] -eq 'off') { $env:LARP_BYTE_VIEWS = '0' }
 if ($opt['shader_replace'] -eq 'off') { $env:LARP_SHADER_REPLACE = '0' }
+if ($opt['frame_pacing'] -eq 'grid') { $env:LARP_EVEN_PACING = '0' }
+if ($opt['fsr_version'] -ne 'default') { $env:LARP_FSR_VERSION = $opt['fsr_version'] }
+if ($opt['async_saves'] -eq 'off') { $env:LARP_ASYNC_SAVES = '0' }
+if ($opt['pipeline_background_threads'] -ne 'default') { $env:LARP_PIPELINE_BACKGROUND_THREADS = $opt['pipeline_background_threads'] }
 
 $logs = Join-Path $here 'logs'
 New-Item -ItemType Directory -Force $env:LARP_CACHE_DIR, $env:LARP_DATA_DIR, $logs | Out-Null
