@@ -1,0 +1,23 @@
+[package]
+name = "foolery-game"
+description = "Everything specific to the title: its containers, build identities, patches."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+memchr.workspace = true
+foolery-core.workspace = true
+foolery-formats.workspace = true
+zlib-rs.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+foolery-loader.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
+[lints]
+workspace = true

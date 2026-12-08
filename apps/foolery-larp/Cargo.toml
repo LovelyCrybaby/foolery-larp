@@ -1,0 +1,47 @@
+[package]
+name = "foolery-larp"
+description = "Command-line front end: inspect, census, convert, run."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+foolery-core.workspace = true
+foolery-pe.workspace = true
+foolery-loader.workspace = true
+foolery-hle.workspace = true
+foolery-shader = { workspace = true, features = ["host"] }
+foolery-game.workspace = true
+foolery-gpu.workspace = true
+mimalloc.workspace = true
+anyhow.workspace = true
+blake3.workspace = true
+memchr.workspace = true
+clap.workspace = true
+walkdir.workspace = true
+foolery-tracy.workspace = true
+tracing.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
+
+[features]
+# Debug-level logs and the debugging switches (frame capture, stack dumps,
+# the host debug layer, scripted keys). Off in a plain release build.
+diagnostics = [
+    "foolery-core/diagnostics",
+    "foolery-gpu/diagnostics",
+    "foolery-hle/diagnostics",
+    "foolery-loader/diagnostics",
+    "foolery-shader/diagnostics",
+]
+# A Tracy profiler client (`foolery-tracy`): zones, frame marks, plots and
+# thread names for `tracy-profiler` or `tracy-capture` to read. Off in the
+# release and diag builds.
+tracy = ["foolery-tracy/tracy"]
+# NVIDIA's Aftermath on Windows (`foolery-gpu` `aftermath.rs`, `FOOLERY_AFTERMATH`): built only
+# when asked for (`--features aftermath`).
+aftermath = ["foolery-hle/aftermath"]
+
+[lints]
+workspace = true
