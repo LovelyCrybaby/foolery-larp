@@ -135,6 +135,7 @@ Special thanks to everyone who made **Thanos Larp** possible:
 - **Kerosene** — In-game **Cheat Menu** framework and mod integration (`F5`).
 - **iceboerg** — Crucial runtime & GPU stability fixes.
 - **jaxe** — Core fixes, aircraft M&K controls, pipeline/GPU optimizations, and community patches.
+- **sousa** - Some Frame Generation Fixes
 - All community testers, cache contributors, and bug reporters helping push stability and FPS forward.
 
 ---
