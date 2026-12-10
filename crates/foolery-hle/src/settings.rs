@@ -30,12 +30,32 @@ use foolery_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, 
 
 pub use menu::{
     BACK, CONFIRM, DOWN, FIRST_PERSON, LEFT, NEXT_PAGE, PREV_PAGE, RIGHT, TOGGLE, UP, ask_quit, reset_test_thread, input, input_with_keys,
-    is_open,
+    is_open, reset_frame,
 };
 
 /// An option's value: one of its choices, or `None`, the title's own (the
 /// layer's, for one of the layer's options).
 type Pick = Option<usize>;
+
+/// Why an option of [`launch_only`] takes effect at the next start only.
+pub(crate) const LAUNCH_ONLY_WHY: &str =
+    "set in the launcher before launch: changing it in-game makes the upscaler's context and its render targets again";
+
+/// The upscaler, its quality preset (native, quality, balanced, ...) and the
+/// FSR version: set before launch only (the launcher writes them to the
+/// settings file at every start), never changed by the F10 menu while the
+/// title runs. The title's own render scale (`scaling_mode`) and frame
+/// generation stay live.
+///
+/// A switch of these while the title runs makes the upscaler's context and
+/// every target sized from its render size again: in one run's log each
+/// switch stalled the title 2.4 to 2.7 s, left windows of title memory over
+/// buffers the GPU owns (`foolery_gpu::regions` errors), and the first switch
+/// to a new preset kept about 1.2 GB for the rest of the run (its pipelines
+/// stay resident, `pipeline::make` world-load retention).
+pub(crate) fn launch_only(def: &Setting) -> bool {
+    matches!(def.key, "upscaler" | "upscaler_mode" | "fsr_version")
+}
 
 struct Opt {
     def: &'static Setting,
@@ -68,6 +88,9 @@ impl Opt {
     /// When a change takes effect in this run. One of the layer's own
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
+        if launch_only(self.def) {
+            return When::Start(LAUNCH_ONLY_WHY);
+        }
         match self.def.when {
             When::Now | When::Reset if !live && self.def.target.in_block() => {
                 When::Start("no hook of the condition of the settings manager's update")
@@ -324,7 +347,34 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "0" if s.target == Target::Upscaler => Some(0.0),
             "1" => Some(1.0),
             "2" => Some(2.0),
+            "3" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::FsrVersion | Target::FsrFgVersion => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(0.0),
+            "3" | "3.1" => Some(1.0),
+            "4" | "4.0" => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
+        Target::Anisotropy => match text.trim().to_ascii_lowercase().trim_end_matches('x') {
+            "16" => Some(16.0),
+            "8" => Some(8.0),
+            "4" => Some(4.0),
+            "1" => Some(1.0),
+            _ => None,
+        },
+        Target::Vignette | Target::DepthOfField | Target::EvenPacing | Target::CloseRecover | Target::WeatherFix => {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "0" | "off" | "false" | "no" => Some(0.0),
+                "1" | "on" | "true" | "yes" => Some(1.0),
+                _ => None,
+            }
+        }
+        Target::SwapBuffers => match text.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(0.0),
+            "2" => Some(2.0),
+            "3" => Some(3.0),
+            _ => None,
         },
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
@@ -386,15 +436,28 @@ fn env(s: &Setting) -> Option<(String, f64)> {
 fn ours(target: Target, value: Option<f64>) {
     use foolery_gpu::reflex::{self, Mode};
     match target {
-        Target::Reflex => reflex::set(match value {
-            Some(0.0) => Mode::Off,
-            Some(2.0) => Mode::Boost,
-            _ => Mode::On,
-        }),
+        Target::Reflex => {
+            reflex::set(match value {
+                Some(0.0) => Mode::Off,
+                Some(2.0) => Mode::Boost,
+                _ => Mode::On,
+            });
+            foolery_gpu::antilag::set_wanted(match value {
+                None => None,
+                Some(0.0) => Some(false),
+                Some(_) => Some(true),
+            });
+        }
         Target::FrameGeneration => {
             foolery_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
         Target::Upscaler => foolery_gpu::dlss::ask_upscaler(value.map(|v| v as u32)),
+        Target::FsrVersion => foolery_gpu::fsr::set_version_override(match value {
+            Some(0.0) => Some(1),
+            Some(1.0) => Some(2),
+            Some(2.0) => Some(3),
+            _ => None,
+        }),
         Target::UpscalerScale => foolery_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => {
             let default_floor = std::env::var("FOOLERY_DEFAULT_SHARPEN")
@@ -408,8 +471,23 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Exposure => foolery_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::Borderless => foolery_gpu::ask_borderless(value.map(|v| v >= 0.5)),
         Target::FrameGenerator => foolery_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::FsrFgVersion => foolery_gpu::set_fg_version(match value {
+            Some(0.0) => Some(1),
+            Some(1.0) => Some(2),
+            Some(2.0) => Some(3),
+            _ => None,
+        }),
+        Target::Anisotropy => foolery_gpu::set_min_anisotropy(value.map(|v| v as u32)),
+        Target::Vignette | Target::DepthOfField => {}
+        Target::EvenPacing => foolery_gpu::set_even_pacing(value.map(|v| v >= 0.5)),
+        Target::SwapBuffers => foolery_gpu::set_swap_buffers(match value {
+            Some(v) if v >= 2.0 => Some(v as u32),
+            _ => None,
+        }),
+        Target::CloseRecover => foolery_gpu::set_close_recover(value.map(|v| v >= 0.5)),
         Target::TextureDetail => foolery_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
         Target::Language => {
             const LANG_TAGS: [&str; 7] = ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW"];
             let tag = match value {
@@ -451,17 +529,37 @@ fn display_choice(target: Target, text: &str) -> String {
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
     match target {
-        Target::Reflex => foolery_gpu::reflex::status(),
+        Target::Reflex => {
+            if foolery_gpu::host_is_amd() {
+                foolery_gpu::antilag::status_text()
+            } else {
+                foolery_gpu::reflex::status()
+            }
+        }
         Target::FrameGeneration => foolery_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => foolery_gpu::dlss::status(),
+        Target::FsrVersion => foolery_gpu::fsr::version()
+            .map_or_else(String::new, |v| format!("Active FSR upscaler: {v}")),
         Target::Sharpening => foolery_gpu::sharpen::status(),
         Target::Exposure => foolery_gpu::planes::exposure_status(),
         Target::Borderless => foolery_gpu::borderless_status(),
         Target::FrameGenerator => foolery_gpu::dlssfg::status(),
-        Target::TextureDetail => foolery_gpu::cardmem::texture_drop_status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => {
-            String::new()
+        Target::FsrFgVersion => {
+            let v = foolery_gpu::dlssfg::fsr_version();
+            if v == "?" { String::new() } else { format!("Active FSR FG: {v}") }
         }
+        Target::TextureDetail => foolery_gpu::cardmem::texture_drop_status(),
+        Target::WeatherFix => crate::weather::status(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::Anisotropy
+        | Target::Vignette
+        | Target::DepthOfField
+        | Target::EvenPacing
+        | Target::SwapBuffers
+        | Target::CloseRecover
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -497,7 +595,17 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 
 pub fn load(path: PathBuf) {
     let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+        Ok(text) => {
+            if let Some(synced) = file::sync_comments_preserving_values(&text) {
+                match save(&path, &synced) {
+                    Ok(()) => tracing::info!("settings: {} refreshed with latest options/comments", path.display()),
+                    Err(e) => tracing::warn!("settings: {} comment refresh failed ({e})", path.display()),
+                }
+                synced
+            } else {
+                text
+            }
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let text = file::default_text();
             match save(&path, &text) {
@@ -772,12 +880,21 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::FsrVersion
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrFgVersion
+            | Target::Anisotropy
+            | Target::Vignette
+            | Target::DepthOfField
+            | Target::EvenPacing
+            | Target::SwapBuffers
+            | Target::CloseRecover
             | Target::TextureDetail
+            | Target::WeatherFix
             | Target::FirstPerson
             | Target::Language => None,
         }
@@ -810,12 +927,21 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::FsrVersion
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrFgVersion
+            | Target::Anisotropy
+            | Target::Vignette
+            | Target::DepthOfField
+            | Target::EvenPacing
+            | Target::SwapBuffers
+            | Target::CloseRecover
             | Target::TextureDetail
+            | Target::WeatherFix
             | Target::FirstPerson
             | Target::Language => {}
         }

@@ -153,43 +153,75 @@ pub fn run(
     //   FOOLERY_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   FOOLERY_PROMPTS=xbox: keep stock Xbox prompts
     {
-        let prompts_env = std::env::var("FOOLERY_PROMPTS").ok();
-        let env_lc = prompts_env.as_deref().map(|s| s.trim().to_ascii_lowercase());
-        let style = match env_lc.as_deref() {
-            Some("xbox") => None,
-            Some("playstation" | "ps" | "dualsense") => Some(foolery_game::prompts::Style::PlayStation),
-            Some("keys" | "keycaps" | "keyboard" | "kb") => Some(foolery_game::prompts::Style::KeyCaps),
-            _ if foolery_hle::modules::gameinput::playstation_pad_present() => {
-                Some(foolery_game::prompts::Style::PlayStation)
-            }
-            _ => None,
-        };
+        let prompts_env = std::env::var("FOOLERY_PROMPTS")
+            .ok()
+            .or_else(|| Some(foolery_hle::modules::gameinput::configured_prompt_mode_str().to_owned()));
+        let controls_env = std::env::var("FOOLERY_CONTROLS").ok();
+        let mnk_enabled = foolery_hle::modules::gameinput::mnk::enabled()
+            || foolery_hle::modules::gameinput::native_mouse_enabled();
+        let mode = resolve_prompt_mode(prompts_env.as_deref(), controls_env.as_deref(), mnk_enabled);
+        foolery_hle::modules::gameinput::set_prompt_mode(mode, mnk_enabled);
         // Key caps name the keys `bindings.ini` binds (first choice of each control) as the
-        // player's layout prints them, not the stand-in pad's fixed keys.
-        if style == Some(foolery_game::prompts::Style::KeyCaps) {
+        // player's layout prints them, not the stand-in pad's fixed keys. Register them in both
+        // forced KeyCaps and Auto mode so switching to M&K at runtime shows the user's bindings.
+        if matches!(
+            mode,
+            foolery_hle::modules::gameinput::PromptMode::KeyCaps
+                | foolery_hle::modules::gameinput::PromptMode::Auto
+        ) {
             foolery_game::prompts::use_bound_keys(foolery_hle::modules::gameinput::prompt_keys());
             // The driver seat's keys, where several act otherwise: icons are swapped to them live while driving
             // (`foolery_hle::iconswap`).
             foolery_game::prompts::use_driving_keys(foolery_hle::modules::gameinput::prompt_keys_driving());
             foolery_game::prompts::use_printed_letters(foolery_hle::modules::gameinput::printed_letters());
         }
-        if let Some(style) = style {
-            let label = match style {
-                foolery_game::prompts::Style::PlayStation => "PlayStation symbols",
-                foolery_game::prompts::Style::KeyCaps => "Keyboard key caps",
-            };
-            if let Some(b) = build {
-                match unsafe { foolery_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => {
-                        println!("prompts        {label}: hook placed");
-                        // Key caps: the driver seat's keys shown live by swapping icon numbers.
-                        if style == foolery_game::prompts::Style::KeyCaps {
+        if let Some(b) = build {
+            match mode {
+                foolery_hle::modules::gameinput::PromptMode::Auto => {
+                    match unsafe {
+                        foolery_game::prompts::hook::install_dynamic(
+                            &image,
+                            b.key_prompts,
+                            foolery_hle::modules::gameinput::active_prompt_style,
+                        )
+                    } {
+                        Ok(()) => {
+                            println!("prompts        Auto (Keyboard & Mouse / PS5 / Xbox): hook placed");
                             // SAFETY: the mapped, bound image; no title thread runs yet.
                             unsafe { foolery_hle::iconswap::install(image.base()) };
                         }
+                        Err(refused) => println!("prompts        Auto: {refused}"),
                     }
-                    Err(refused) => println!("prompts        {label}: {refused}"),
                 }
+                foolery_hle::modules::gameinput::PromptMode::KeyCaps => {
+                    match unsafe {
+                        foolery_game::prompts::hook::install(
+                            &image,
+                            b.key_prompts,
+                            foolery_game::prompts::Style::KeyCaps,
+                        )
+                    } {
+                        Ok(()) => {
+                            println!("prompts        Keyboard key caps: hook placed");
+                            // SAFETY: the mapped, bound image; no title thread runs yet.
+                            unsafe { foolery_hle::iconswap::install(image.base()) };
+                        }
+                        Err(refused) => println!("prompts        Keyboard key caps: {refused}"),
+                    }
+                }
+                foolery_hle::modules::gameinput::PromptMode::PlayStation => {
+                    match unsafe {
+                        foolery_game::prompts::hook::install(
+                            &image,
+                            b.key_prompts,
+                            foolery_game::prompts::Style::PlayStation,
+                        )
+                    } {
+                        Ok(()) => println!("prompts        PlayStation symbols: hook placed"),
+                        Err(refused) => println!("prompts        PlayStation symbols: {refused}"),
+                    }
+                }
+                foolery_hle::modules::gameinput::PromptMode::Xbox => {}
             }
         }
         foolery_hle::modules::gameinput::install_dualsense_triggers();
@@ -199,12 +231,25 @@ pub fn run(
     // The settings file before the hooks that read it.
     foolery_hle::settings::load(foolery_hle::runtime::title().settings_file());
     if let Some(res) = foolery_hle::settings::requested_resolution() {
-        crate::hooks::ui_pool_for_resolution(
-            &hash,
-            image.base(),
-            matches!(console, Console::SeriesS),
-            res,
-        );
+        let series_s = matches!(console, Console::SeriesS);
+        // Native ultrawide output (wider than 16:9), unless the community ultrawide mod
+        // (`FOOLERY_ULTRAWIDE_DLL`) is asked for: it patches the same places itself.
+        let uw_mod = std::env::var_os("FOOLERY_ULTRAWIDE_DLL").is_some_and(|p| !p.is_empty());
+        if foolery_game::settings::is_native_ultrawide(res) && !uw_mod {
+            // SAFETY: the mapped image is live and no title thread has started.
+            match unsafe { crate::hooks::ultrawide_output(&hash, image.base(), series_s, res) } {
+                Ok(()) => {
+                    let _ = foolery_core::NATIVE_OUTPUT.set(res);
+                    println!("resolution     native SDR display mode {}x{}", res.0, res.1);
+                }
+                Err(e) => {
+                    tracing::warn!("resolution: native ultrawide output {}x{} not set up: {e:#}", res.0, res.1);
+                    crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+                }
+            }
+        } else {
+            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+        }
     }
     foolery_loader::report_crashes();
     foolery_loader::log_crashes_to(temp.with_file_name("crashes.log"));
@@ -215,9 +260,14 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
+    // Before subrender.rs changes the task maker: the order checks its code as the build has it.
+    crate::subrender_order::check(image.base());
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: the title's image, mapped; no title code runs yet.
+    unsafe { crate::subrender_order::install(image.base()) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
+    crate::hooks::fence_wait(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
@@ -234,6 +284,10 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    // The stuck weather (the `weather_fix` row / `FOOLERY_WEATHER_VERIFIED`, build 1.0.2.1 only),
+    // before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { foolery_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
@@ -533,6 +587,44 @@ fn load_ultrawide_mod() {
     }
 }
 
+fn resolve_prompt_mode(
+    prompts_env: Option<&str>,
+    controls_env: Option<&str>,
+    mnk_enabled: bool,
+) -> foolery_hle::modules::gameinput::PromptMode {
+    use foolery_hle::modules::gameinput::PromptMode;
+    let prompt = prompts_env.map(|s| s.trim().to_ascii_lowercase());
+    let controls = controls_env.map(|s| s.trim().to_ascii_lowercase());
+    let controller_only = !mnk_enabled
+        || matches!(
+            controls.as_deref(),
+            Some("pad" | "controller" | "xbox" | "ps5" | "playstation")
+        );
+    match controls.as_deref() {
+        Some("ps5" | "playstation" | "dualsense") => match prompt.as_deref() {
+            Some("xbox") => PromptMode::Xbox,
+            Some("auto") => PromptMode::Auto,
+            _ => PromptMode::PlayStation,
+        },
+        _ if controller_only => match prompt.as_deref() {
+            Some("playstation" | "ps" | "dualsense" | "ps5") => PromptMode::PlayStation,
+            Some("auto") => PromptMode::Auto,
+            // Controller-only modes disable M&K, so never leave legacy keyboard keycaps active.
+            _ => PromptMode::Xbox,
+        },
+        _ => match prompt.as_deref() {
+            Some("xbox") => PromptMode::Xbox,
+            Some("playstation" | "ps" | "dualsense" | "ps5") => PromptMode::PlayStation,
+            Some("keys" | "keycaps" | "keyboard" | "kb") => PromptMode::KeyCaps,
+            Some("auto") => PromptMode::Auto,
+            _ => match controls.as_deref() {
+                Some("mnk" | "keyboard") => PromptMode::KeyCaps,
+                _ => PromptMode::Auto,
+            },
+        },
+    }
+}
+
 /// Closing jaxe's own presenting window (Alt+F4, its close button, a close message) ends the title cleanly.
 fn foolery_gpu_close_hook() {
     foolery_hle::set_on_close(foolery_hle::modules::lifecycle::closed_by_user);
@@ -577,5 +669,24 @@ fn timers(base: usize, size: usize) {
             );
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use foolery_hle::modules::gameinput::PromptMode;
+
+    use super::resolve_prompt_mode;
+
+    #[test]
+    fn resolve_prompt_mode_follows_control_modes() {
+        assert_eq!(resolve_prompt_mode(Some("keys"), Some("pad"), false), PromptMode::Xbox);
+        assert_eq!(resolve_prompt_mode(None, Some("pad"), false), PromptMode::Xbox);
+        assert_eq!(resolve_prompt_mode(Some("playstation"), Some("pad"), false), PromptMode::PlayStation);
+        assert_eq!(resolve_prompt_mode(Some("keys"), Some("ps5"), false), PromptMode::PlayStation);
+        assert_eq!(resolve_prompt_mode(None, Some("ps5"), false), PromptMode::PlayStation);
+        assert_eq!(resolve_prompt_mode(Some("keys"), Some("mnk"), true), PromptMode::KeyCaps);
+        assert_eq!(resolve_prompt_mode(None, Some("mnk"), true), PromptMode::KeyCaps);
+        assert_eq!(resolve_prompt_mode(Some("auto"), Some("auto"), true), PromptMode::Auto);
+    }
 }
 

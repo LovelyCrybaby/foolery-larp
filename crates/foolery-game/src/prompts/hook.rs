@@ -11,7 +11,7 @@
 use std::cell::OnceCell;
 use std::ffi::{CString, c_char, c_void};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use foolery_formats::gfx;
@@ -85,13 +85,26 @@ struct Title {
 
 static TITLE: OnceLock<Title> = OnceLock::new();
 
-/// What the icon movie is redrawn as, set once with the hook; key caps
-/// until then.
-static STYLE: OnceLock<Style> = OnceLock::new();
+/// Live style provider for dynamic switching (`Auto` mode); returns `None` when
+/// the active device uses native Xbox prompts.
+static STYLE_PROVIDER: OnceLock<fn() -> Option<Style>> = OnceLock::new();
 
-/// Whether a movie has been answered with a copy yet, so that the first
-/// answer is logged.
-static SERVED: AtomicBool = AtomicBool::new(false);
+/// Fixed style when installed without a dynamic provider.
+static FIXED_STYLE: OnceLock<Option<Style>> = OnceLock::new();
+
+/// Active prompt mode (`0 = unset, 1 = xbox, 2 = keycaps, 3 = playstation`) last
+/// logged by [`serve`] so transitions log cleanly once per switch.
+static SERVED_MODE: AtomicU8 = AtomicU8::new(0);
+
+fn active_style() -> Option<Style> {
+    if let Some(provider) = STYLE_PROVIDER.get() {
+        return provider();
+    }
+    if let Some(&fixed) = FIXED_STYLE.get() {
+        return fixed;
+    }
+    Some(Style::KeyCaps)
+}
 
 /// Warnings logged once each, however often their cause comes back.
 #[derive(Clone, Copy, Debug)]
@@ -113,18 +126,35 @@ fn warn_once(warning: Warning) {
     }
 }
 
-/// A movie the store handed over and our redrawn copy of it.
+/// A movie the store handed over and its lazily cached redrawn copies per style.
 struct Drawn {
     original: Box<[u8]>,
-    redrawn: &'static [u8],
+    keycaps: Option<&'static [u8]>,
+    playstation: Option<&'static [u8]>,
 }
 
-/// Where the store keeps a movie we have a redrawn copy of.
+impl Drawn {
+    fn for_style(&self, style: Style) -> Option<&'static [u8]> {
+        match style {
+            Style::KeyCaps => self.keycaps,
+            Style::PlayStation => self.playstation,
+        }
+    }
+
+    fn set_style(&mut self, style: Style, bytes: &'static [u8]) {
+        match style {
+            Style::KeyCaps => self.keycaps = Some(bytes),
+            Style::PlayStation => self.playstation = Some(bytes),
+        }
+    }
+}
+
+/// Where the store keeps a movie we track (`movie` is its index in [`Kept::drawn`]).
 struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    movie: usize,
 }
 
 /// The redrawn movies, one per distinct original; icon movies that could
@@ -172,6 +202,29 @@ pub unsafe fn install(
     offsets: HookOffsets,
     style: Style,
 ) -> Result<(), Refused> {
+    FIXED_STYLE.set(Some(style)).map_err(|_| Refused::AlreadyPlaced)?;
+    // SAFETY: forwarded from caller.
+    unsafe { install_inner(image, offsets) }
+}
+
+/// Replaces the title's movie address pointer with [`movie_address`], selecting
+/// `KeyCaps`, `PlayStation`, or native Xbox (`None`) dynamically via `provider`.
+///
+/// # Safety
+///
+/// `image` is the mapped and bound image of the build `offsets` belong to,
+/// and no title thread runs yet.
+pub unsafe fn install_dynamic(
+    image: &LoadedImage,
+    offsets: HookOffsets,
+    provider: fn() -> Option<Style>,
+) -> Result<(), Refused> {
+    STYLE_PROVIDER.set(provider).map_err(|_| Refused::AlreadyPlaced)?;
+    // SAFETY: forwarded from caller.
+    unsafe { install_inner(image, offsets) }
+}
+
+unsafe fn install_inner(image: &LoadedImage, offsets: HookOffsets) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
     // SAFETY: no title thread runs, per the caller.
@@ -193,7 +246,6 @@ pub unsafe fn install(
         }
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
-    STYLE.set(style).map_err(|_| Refused::AlreadyPlaced)?;
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
     unsafe { image.write_pointer(slot, hook as usize) }?;
@@ -305,20 +357,33 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
     Some(copy.into_boxed_slice())
 }
 
-/// The redrawn copy of `original`, drawn once for each distinct original.
-/// `None` when it is not the icon movie or cannot be drawn; an icon movie
-/// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
-    let drawn_before = |kept: &Kept| {
-        kept.drawn
-            .iter()
-            .find(|drawn| drawn.original == original)
-            .map(|drawn| drawn.redrawn)
-    };
+fn redraw_with(original: &[u8], style: Style) -> Result<&'static [u8], Refusal> {
+    let fonts = OnceCell::new();
+    let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+    let drawn = style.redraw(original, &glyph)?;
+    let redrawn: &'static [u8] = Box::leak(drawn.into_boxed_slice());
+    match style {
+        Style::KeyCaps => tracing::info!(
+            bytes = redrawn.len(),
+            "prompts: key caps drawn into the icon movie"
+        ),
+        Style::PlayStation => tracing::info!(
+            bytes = redrawn.len(),
+            "prompts: PlayStation symbols drawn into the icon movie"
+        ),
+    }
+    Ok(redrawn)
+}
+
+/// Ensures an entry in `Kept::drawn` for `original` (verifying it is an icon
+/// movie) and returns its index in `Kept::drawn`. Draws the currently active
+/// style (or `KeyCaps` if Xbox is currently active) once so subsequent
+/// switches between KeyCaps / PlayStation / Xbox stay instant.
+fn ensure_movie(original: Box<[u8]>) -> Option<usize> {
     {
         let kept = kept();
-        if let Some(redrawn) = drawn_before(&kept) {
-            return Some(redrawn);
+        if let Some(idx) = kept.drawn.iter().position(|d| d.original == original) {
+            return Some(idx);
         }
         if kept.refused.contains(&original) {
             return None;
@@ -329,30 +394,22 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             return None;
         }
     }
-    let fonts = OnceCell::new();
-    let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
-    let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
-        Ok(drawn) => {
-            let drawn = drawn.into_boxed_slice();
+    let style = active_style().unwrap_or(Style::KeyCaps);
+    let warning = match redraw_with(&original, style) {
+        Ok(redrawn) => {
             let mut kept = kept();
-            if let Some(redrawn) = drawn_before(&kept) {
-                return Some(redrawn);
+            if let Some(idx) = kept.drawn.iter().position(|d| d.original == original) {
+                return Some(idx);
             }
-            let redrawn: &'static [u8] = Box::leak(drawn);
-            kept.drawn.push(Drawn { original, redrawn });
-            drop(kept);
-            match style {
-                Style::KeyCaps => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: key caps drawn into the icon movie"
-                ),
-                Style::PlayStation => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: PlayStation symbols drawn into the icon movie"
-                ),
-            }
-            return Some(redrawn);
+            let mut entry = Drawn {
+                original,
+                keycaps: None,
+                playstation: None,
+            };
+            entry.set_style(style, redrawn);
+            let idx = kept.drawn.len();
+            kept.drawn.push(entry);
+            return Some(idx);
         }
         Err(Refusal::NotIconMovie) => return None,
         Err(Refusal::Unreadable) => Warning::Unreadable,
@@ -367,18 +424,51 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     None
 }
 
-/// Keeps a redrawn copy of the movie at `memory` when it is the icon movie,
-/// and forgets what the store kept under its tag before.
+/// Returns the cached redrawn bytes for `movie` in `style`, drawing them lazily
+/// outside [`KEPT`] if this style has not yet been requested for `movie`.
+fn redrawn_for(movie: usize, style: Style) -> Option<&'static [u8]> {
+    let original = {
+        let kept = kept();
+        let entry = kept.drawn.get(movie)?;
+        if let Some(bytes) = entry.for_style(style) {
+            return Some(bytes);
+        }
+        entry.original.clone()
+    };
+    let redrawn = match redraw_with(&original, style) {
+        Ok(bytes) => bytes,
+        Err(Refusal::NotIconMovie) => return None,
+        Err(Refusal::Unreadable) => {
+            warn_once(Warning::Unreadable);
+            return None;
+        }
+        Err(Refusal::NothingDrawn) => {
+            warn_once(Warning::NothingDrawn);
+            return None;
+        }
+    };
+    let mut kept = kept();
+    if let Some(entry) = kept.drawn.get_mut(movie) {
+        if let Some(existing) = entry.for_style(style) {
+            return Some(existing);
+        }
+        entry.set_style(style, redrawn);
+    }
+    Some(redrawn)
+}
+
+/// Keeps a tracked icon movie entry for `memory`, forgetting what the store kept
+/// under its tag before.
 ///
 /// # Safety
 ///
 /// `memory` names bytes the title holds readable for this call.
 unsafe fn keep(memory: &InMemory) {
     // SAFETY: forwarded from the caller.
-    let redrawn = unsafe { copy_of(memory) }.and_then(redrawn);
+    let movie = unsafe { copy_of(memory) }.and_then(ensure_movie);
     let mut kept = kept();
     kept.stored.retain(|stored| stored.tag != memory.tag);
-    let Some(redrawn) = redrawn else {
+    let Some(movie) = movie else {
         return;
     };
     if kept.stored.len() >= MOST_STORED {
@@ -388,24 +478,40 @@ unsafe fn keep(memory: &InMemory) {
         tag: memory.tag.to_owned(),
         address: memory.address,
         len: memory.len,
-        redrawn,
+        movie,
     });
 }
 
-/// The redrawn copy of the movie the store keeps at `memory`.
-fn served(memory: &InMemory) -> Option<&'static [u8]> {
+/// The tracked movie index for `memory`, if it is a known icon movie.
+fn tracked_movie(memory: &InMemory) -> Option<usize> {
     kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| stored.redrawn)
+        .map(|stored| stored.movie)
 }
 
-/// Answers a movie that loads the icon movie by name with our copy.
+/// Answers a movie that loads the icon movie by name with the active style's
+/// copy (or leaves Xbox's original untouched when Xbox is active).
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    let Some(movie_idx) = tracked_movie(memory) else {
+        return;
+    };
+    let style = active_style();
+    let mode_id = match style {
+        None => 1,
+        Some(Style::KeyCaps) => 2,
+        Some(Style::PlayStation) => 3,
+    };
+    let Some(style) = style else {
+        if SERVED_MODE.swap(mode_id, Ordering::Relaxed) != mode_id {
+            tracing::info!("prompts: the title loads the icon movie with Xbox symbols");
+        }
+        return;
+    };
+    let Some(movie) = redrawn_for(movie_idx, style) else {
         return;
     };
     // SAFETY: the name in the caller's record, owned by the caller.
@@ -417,8 +523,8 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     // SAFETY: the title's own string assignment on the answer string, the
     // way the title's function has just assigned it; the text is copied.
     unsafe { (title.assign_string)(out, text.as_ptr()) };
-    if !SERVED.swap(true, Ordering::Relaxed) {
-        match STYLE.get().copied().unwrap_or(Style::KeyCaps) {
+    if SERVED_MODE.swap(mode_id, Ordering::Relaxed) != mode_id {
+        match style {
             Style::KeyCaps => {
                 tracing::info!("prompts: the title loads the icon movie with key caps");
             }
@@ -668,5 +774,59 @@ mod tests {
         assert_eq!(ask(0, &name, &replaced), [""; 0]);
         assert_eq!(ask(3, &name, &one), [""; 0]);
         assert_eq!(ask(3, &name, &two), served);
+
+        // Dynamic style provider switches between KeyCaps, PlayStation, and Xbox (original).
+        use super::{STYLE_PROVIDER, Style};
+        use foolery_formats::gfx::{self, Contour, Edge, Movie, Point};
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let point = |x, y| Point { x, y };
+        let rect = |id, rgba, [l, t, r, b]: [i32; 4]| {
+            let contour = Contour {
+                start: point(l, t),
+                edges: [point(r, t), point(r, b), point(l, b), point(l, t)]
+                    .map(Edge::Line)
+                    .to_vec(),
+            };
+            gfx::shape(id, rgba, &[contour]).unwrap()
+        };
+        let shaped_bytes = icon_movie(&known_icons());
+        let shaped_base = Movie::parse(&shaped_bytes).unwrap();
+        let bodies: Vec<_> = known_icons()
+            .into_iter()
+            .flat_map(|(_, shapes)| {
+                [
+                    rect(shapes[0], [0xFF; 4], [0, 0, 1280, 1280]),
+                    rect(shapes[1], [10, 20, 30, 0xFF], [200, 200, 1080, 1080]),
+                    rect(shapes[2], [10, 20, 30, 0xFF], [440, 320, 840, 960]),
+                ]
+            })
+            .collect();
+        let shaped = shaped_base.replace_shapes(&bodies).unwrap();
+        let shaped_mem = in_memory(&shaped, "tag-shaped");
+        assert_eq!(ask(0, &name, &shaped_mem), [""; 0]);
+        let keycaps = ask(3, &name, &shaped_mem);
+        assert_eq!(keycaps.len(), 1);
+        let keycaps_mem = InMemory::parse(&keycaps[0]).unwrap();
+
+        static DYNO: AtomicU8 = AtomicU8::new(0);
+        fn test_provider() -> Option<Style> {
+            match DYNO.load(Ordering::Relaxed) {
+                1 => Some(Style::PlayStation),
+                2 => None,
+                _ => Some(Style::KeyCaps),
+            }
+        }
+        let _ = STYLE_PROVIDER.set(test_provider);
+        DYNO.store(1, Ordering::Relaxed);
+        let ps = ask(3, &name, &shaped_mem);
+        assert_eq!(ps.len(), 1);
+        let ps_mem = InMemory::parse(&ps[0]).unwrap();
+        assert_ne!(ps_mem.address, keycaps_mem.address);
+
+        DYNO.store(2, Ordering::Relaxed);
+        assert_eq!(ask(3, &name, &shaped_mem), [""; 0]);
+
+        DYNO.store(0, Ordering::Relaxed);
+        assert_eq!(ask(3, &name, &shaped_mem), keycaps);
     }
 }

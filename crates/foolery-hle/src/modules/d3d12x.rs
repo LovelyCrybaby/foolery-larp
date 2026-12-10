@@ -27,6 +27,8 @@ extern "system" fn create_device(
 fn host_gpu_failed(what: &str) -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
     foolery_loader::log_crash(&format!("jaxe: host GPU failure: {what}"));
+    // Saves are written by the CPU: a failed card does not stop the last one reaching the disk.
+    super::xgamesave::flush("host GPU failed");
     const DXGI_ERROR_DEVICE_REMOVED: u32 = 0x887A_0005;
     // SAFETY: ends our own process.
     unsafe { TerminateProcess(GetCurrentProcess(), DXGI_ERROR_DEVICE_REMOVED) };

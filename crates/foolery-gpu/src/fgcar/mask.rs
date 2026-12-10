@@ -19,7 +19,8 @@ const COLUMNS: usize = 3;
 const FIELD: usize = 4;
 const BOX: usize = 5;
 const UNDER: usize = 6;
-const PASSES: usize = 7;
+const TRAFFIC: usize = 7;
+const PASSES: usize = 8;
 
 /// Rounds of spreading the mark along rows, then columns.
 const SPREADS: usize = 4;
@@ -358,6 +359,7 @@ impl Mask {
             dispatch(BOX, groups[0], groups[1]);
             dispatch(UNDER, groups[0], groups[1]);
             dispatch(FIELD, groups[0], groups[1]);
+            dispatch(TRAFFIC, groups[0], groups[1]);
             list.ResourceBarrier(&[
                 transition(&self.marks[write], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
                 transition(&self.field, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
@@ -366,6 +368,20 @@ impl Mask {
         self.next = before;
         self.before_valid = true;
         Ok(&self.field)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_hlsl_passes_compile() {
+        for pass in 0..PASSES {
+            let source = format!("#define PASS {pass}\n{SOURCE}");
+            crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .unwrap_or_else(|e| panic!("mask.hlsl pass {pass} compile failed: {e}"));
+        }
     }
 }
 

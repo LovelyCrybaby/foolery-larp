@@ -28,6 +28,8 @@ $Defaults = [ordered]@{
     FrameRate                     = '60'
     FrameGen                      = 'Off'
     AntiLag                       = 'On'
+    # On = Anti-Lag 2 stays paired with frame generation (the lock-ups in the logs); ini-only switch
+    AntiLagWithFG                 = 'Off'
     EvenPacing                    = 'On'
     HighRamPerf                   = $(if ($Hw.RamGB -ge 40) { 'On' } else { 'Off' })
     DirectFeed                    = 'On'
@@ -45,6 +47,8 @@ $Defaults = [ordered]@{
     Overlay                       = 'Off'
     CrashData                     = 'Off'
     FirstPerson                   = 'Off'
+    Ultimate                      = 'On'
+    FontSpacing                   = 'Normal'
     RayTracing                    = 'Profile'
     EffectsPreset                 = 'Off'
     LightingPreset                = 'Off'
@@ -598,6 +602,7 @@ $Settings = Load-ThanosSettings
                     <Button x:Name="BtnLaunch" Content="▶  LAUNCH GAME" Style="{StaticResource PrimaryBtn}" Width="220" Height="44" FontSize="14"/>
                     <Button x:Name="BtnPrecompileCore" Content="PRECOMPILE PIPELINES" Style="{StaticResource OutlineBtn}" Height="44" Margin="12,0,0,0"/>
                     <Button x:Name="BtnSaveCore" Content="SAVE CONFIG" Style="{StaticResource OutlineBtn}" Height="44" Margin="12,0,0,0"/>
+                    <Button x:Name="BtnStabilityFirst" Content="STABILITY FIRST" Style="{StaticResource OutlineBtn}" BorderBrush="#FFB020" Foreground="#FFB020" Height="44" Margin="12,0,0,0"/>
                   </StackPanel>
                   <StackPanel Orientation="Horizontal" Margin="0,10,0,0">
                     <Button x:Name="BtnCheckUpdates" Content="CHECK FOR UPDATES" Style="{StaticResource OutlineBtn}" BorderBrush="#20E389" Foreground="#20E389" Height="34"/>
@@ -656,6 +661,7 @@ $Settings = Load-ThanosSettings
                       <StackPanel Margin="0,0,12,10"><TextBlock Text="Ray Tracing" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbRT"/></StackPanel>
                       <StackPanel Margin="0,0,0,10"><TextBlock Text="RT Dynamic Shadows" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbRTDyn"/></StackPanel>
                       <StackPanel Margin="0,0,12,10"><TextBlock Text="First-Person View (F7)" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbFirstPerson"/></StackPanel>
+                      <StackPanel Margin="0,0,12,10"><TextBlock Text="Ultimate Edition" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbUltimate"/></StackPanel>
                       <StackPanel Margin="0,0,12,10"><TextBlock Text="Motion Blur" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbMotionBlur"/></StackPanel>
                       <StackPanel Margin="0,0,0,10"><TextBlock Text="Distant Detail (Far LODs)" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbDistantDetail"/></StackPanel>
                       <StackPanel Margin="0,0,12,10"><TextBlock Text="Effects FPS Preset" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbEffectsPreset"/></StackPanel>
@@ -721,7 +727,7 @@ $Settings = Load-ThanosSettings
                       <StackPanel Margin="0,0,12,10"><TextBlock Text="Swap Chain Buffers" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbSwapBuffers"/></StackPanel>
                       <StackPanel Margin="0,0,12,10"><TextBlock Text="Buffer Copies Ahead (Exp.)" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbBufferAhead"/></StackPanel>
                       <StackPanel Margin="0,0,0,10"><TextBlock Text="Send Lists As Prepared (Exp.)" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbSendAsPrepared"/></StackPanel>
-                      <StackPanel Margin="0,0,12,10"><TextBlock Text="FSR Frame Gen Version" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbFsrFgVersion"/></StackPanel>
+                      <StackPanel Margin="0,0,12,10"><TextBlock x:Name="LblFrameGenVersion" Text="Frame Gen Version" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbFsrFgVersion"/></StackPanel>
                       <StackPanel Margin="0,0,12,10"><TextBlock Text="Shader Wave Width" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbWaveLanes"/></StackPanel>
                       <StackPanel Margin="0,0,0,10"><TextBlock Text="Shader Build Threads" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbPreloadThreads"/></StackPanel>
                       <StackPanel Margin="0,0,12,0"><TextBlock Text="CPU Cores Affinity" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbCpuCores"/></StackPanel>
@@ -838,6 +844,7 @@ $Settings = Load-ThanosSettings
                       <StackPanel Margin="0,0,14,10"><TextBlock Text="Cheat Menu (Thanos Larp / Kerosene)" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbModMenu"/></StackPanel>
                       <StackPanel Margin="0,0,0,10"><TextBlock Text="Ultrawide" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbUltrawide"/></StackPanel>
                       <StackPanel Margin="0,0,14,0"><TextBlock Text="Vehicle Camera Auto-Center (F8)" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbVehicleAutoCenter"/></StackPanel>
+                      <StackPanel Margin="0,0,0,0"><TextBlock Text="Font Spacing (launcher text)" FontSize="11.5" Foreground="#9AB4CF" Margin="0,0,0,4"/><ComboBox x:Name="CmbFontSpacing"/></StackPanel>
                     </UniformGrid>
                     <Border Background="#0C192A" BorderBrush="#1C4669" BorderThickness="1" Padding="10,8" Margin="0,2,0,10">
                       <StackPanel>
@@ -911,17 +918,17 @@ foreach ($n in @(
     'TxtGameDir','BtnBrowseGame','LblTitleDetected',
     'TxtCacheDirCore','BtnBrowseCacheCore','BtnMakeCompatCore','BtnOpenCacheCore','CoreCompatBanner','LblCoreCacheSummary',
     'CmbProfile','CmbConsole','CmbResolution','CmbWindow','CmbIntro','CmbCompileCore','CmbPrecompileScope',
-    'LblLaunchSummary','BtnLaunch','BtnPrecompileCore','BtnSaveCore','BtnCheckUpdates','BtnOpenLogsCore','BtnExportLauncher','BtnImportLauncher',
+    'LblLaunchSummary','BtnLaunch','BtnPrecompileCore','BtnSaveCore','BtnStabilityFirst','BtnCheckUpdates','BtnOpenLogsCore','BtnExportLauncher','BtnImportLauncher',
     'CmbUpscaler','CmbUpscaleQuality','CmbSharpening','CmbFsrVersion','CmbTexDetail','CmbTexStreaming','CmbAniso','CmbMipBias',
-    'CmbGI','CmbRT','CmbRTDyn','CmbFirstPerson','CmbMotionBlur','CmbDistantDetail','CmbEffectsPreset','CmbLightingPreset','CmbReflectionQuality','CmbVignette','CmbDepthOfField','CmbLanguage',
+    'CmbGI','CmbRT','CmbRTDyn','CmbFirstPerson','CmbUltimate','CmbMotionBlur','CmbDistantDetail','CmbEffectsPreset','CmbLightingPreset','CmbReflectionQuality','CmbVignette','CmbDepthOfField','CmbLanguage',
     'CmbFrameRate','CmbFrameGen','CmbAntiLag','CmbEvenPacing','CmbCloseRecover','CmbOverlay',
     'CmbHighRam','CmbDirectFeed','CmbDStorageMB','CmbKeptMipMB','CmbCrashFix','CmbAsyncSaves','CmbCrashData',
-    'CmbSwapBuffers','CmbBufferAhead','CmbSendAsPrepared','CmbFsrFgVersion','CmbWaveLanes','CmbPreloadThreads','CmbCpuCores','CmbKeepDrawn',
+    'CmbSwapBuffers','CmbBufferAhead','CmbSendAsPrepared','LblFrameGenVersion','CmbFsrFgVersion','CmbWaveLanes','CmbPreloadThreads','CmbCpuCores','CmbKeepDrawn',
     'TxtCacheDirMgr','BtnBrowseCacheMgr','BtnDefaultCacheMgr','BtnRefreshCache',
     'StatShaders','StatPipes','StatBlobs','StatDStorage','LblMgrVerdict','LblMgrIssues',
     'ChkStripBlobs','ChkAdoptFlags','ChkExportBlobs','ChkExportDStorage',
     'BtnMakeCompatMgr','BtnImportCache','BtnExportCache','BtnSyncLocal','BtnPrecompileMgr','BtnOpenCacheMgr','TxtCacheLog',
-    'CmbControls','CmbPrompts','CmbVehicleAutoCenter','CmbModMenu','CmbUltrawide','TxtExtra','BindingsGrid',
+    'CmbControls','CmbPrompts','CmbVehicleAutoCenter','CmbModMenu','CmbUltrawide','CmbFontSpacing','TxtExtra','BindingsGrid',
     'BtnOpenLogs','BtnOpenData','BtnOpenRoot','BtnZipLogs','BtnExportSettings','FooterLeft','FooterRight'
 )) { $Ui[$n] = Find $n }
 
@@ -931,6 +938,72 @@ function Set-Combo {
     foreach ($it in $Items) { [void]$Combo.Items.Add($it) }
     $idx = [Array]::IndexOf($Items, $Value)
     $Combo.SelectedIndex = if ($idx -ge 0) { $idx } else { 0 }
+}
+
+function Update-FrameGenVersionUi {
+    param([string]$FrameGenChoice)
+    $prevApplying = $script:ThanosApplyingUi
+    $script:ThanosApplyingUi = $true
+    try {
+        if ($FrameGenChoice -like 'FSR*') {
+            $Ui.LblFrameGenVersion.Text = 'FSR Frame Gen Version'
+            Set-Combo $Ui.CmbFsrFgVersion @('Auto','3.1','4.0') $Settings.FsrFgVersion
+            $Ui.CmbFsrFgVersion.IsEnabled = $true
+            $Ui.CmbFsrFgVersion.ToolTip = if ($script:Tooltips -and $script:Tooltips.ContainsKey('CmbFsrFgVersion')) { $script:Tooltips['CmbFsrFgVersion'] } else { 'FSR Frame Generation version: 3.1 includes moving-car and shadow de-ghosting; 4.0 disables car de-ghosting.' }
+        } elseif ($FrameGenChoice -like 'XeSS*') {
+            $Ui.LblFrameGenVersion.Text = 'XeSS FG (Experimental)'
+            Set-Combo $Ui.CmbFsrFgVersion @('XeSS 3.0 / FG 1.3.1 (Experimental)') 'XeSS 3.0 / FG 1.3.1 (Experimental)'
+            $Ui.CmbFsrFgVersion.IsEnabled = $false
+            $Ui.CmbFsrFgVersion.ToolTip = 'Experimental: Intel XeSS Frame Generation (XeSS 3.0.2 / libxess_fg 1.3.1). Requires launching directly from the Launcher with XeSS Frame Gen selected. 2x on AMD (RX 5000+) and NVIDIA (GTX 10+), up to 4x on Intel Arc. Uses Intel XeLL in place of Anti-Lag 2.'
+        } elseif ($FrameGenChoice -like 'DLSS*') {
+            $Ui.LblFrameGenVersion.Text = 'DLSS Frame Gen Version'
+            Set-Combo $Ui.CmbFsrFgVersion @('Driver / Bundled') 'Driver / Bundled'
+            $Ui.CmbFsrFgVersion.IsEnabled = $false
+            $Ui.CmbFsrFgVersion.ToolTip = 'DLSS Frame Generation uses the NVIDIA Streamline / DLSS-G runtime.'
+        } else {
+            $Ui.LblFrameGenVersion.Text = 'Frame Gen Version'
+            Set-Combo $Ui.CmbFsrFgVersion @('Frame Gen Off') 'Frame Gen Off'
+            $Ui.CmbFsrFgVersion.IsEnabled = $false
+            $Ui.CmbFsrFgVersion.ToolTip = 'Turn Frame Generation on to choose or view its backend version.'
+        }
+    } finally {
+        $script:ThanosApplyingUi = $prevApplying
+    }
+}
+
+# Font Spacing (launcher text only; saved as FontSpacing): Normal leaves the text as designed;
+# Relaxed and Wide add space between letters (WPF has no letter-spacing property, so a hair or
+# thin space goes between the characters of the launcher's fixed labels) and between lines.
+# Named labels the launcher rewrites at run time, combo boxes and text boxes are left alone.
+$script:ThanosFontOriginal = New-Object 'System.Collections.Generic.Dictionary[object,string]'
+function Get-ThanosFixedTextBlocks {
+    param($Node)
+    if ($null -eq $Node -or $Node -is [string]) { return }
+    if ($Node -is [System.Windows.Controls.ComboBox] -or $Node -is [System.Windows.Controls.TextBox]) { return }
+    if ($Node -is [System.Windows.Controls.TextBlock]) {
+        if ([string]::IsNullOrEmpty($Node.Name) -and -not [string]::IsNullOrEmpty($Node.Text)) { $Node }
+        return
+    }
+    if ($Node -is [System.Windows.DependencyObject]) {
+        foreach ($child in [System.Windows.LogicalTreeHelper]::GetChildren($Node)) { Get-ThanosFixedTextBlocks $child }
+    }
+}
+function Apply-ThanosFontSpacing {
+    param([string]$Mode)
+    $gap = switch ($Mode) { 'Relaxed' { [string][char]0x200A } 'Wide' { [string][char]0x2009 } default { '' } }
+    $line = switch ($Mode) { 'Relaxed' { 1.3 } 'Wide' { 1.5 } default { 0 } }
+    foreach ($tb in @(Get-ThanosFixedTextBlocks $Win)) {
+        if (-not $script:ThanosFontOriginal.ContainsKey($tb)) { $script:ThanosFontOriginal[$tb] = $tb.Text }
+        $orig = $script:ThanosFontOriginal[$tb]
+        $tb.Text = if ($gap) { ($orig.ToCharArray() | ForEach-Object { [string]$_ }) -join $gap } else { $orig }
+        if ($line -gt 0) {
+            $tb.LineStackingStrategy = [System.Windows.LineStackingStrategy]::BlockLineHeight
+            $tb.LineHeight = [Math]::Round($tb.FontSize * $line, 1)
+        } else {
+            $tb.ClearValue([System.Windows.Controls.TextBlock]::LineHeightProperty)
+            $tb.ClearValue([System.Windows.Controls.TextBlock]::LineStackingStrategyProperty)
+        }
+    }
 }
 
 # Fills every launcher control from $Settings (at start and after IMPORT SETTINGS).
@@ -960,6 +1033,7 @@ function Apply-ThanosUiFromSettings {
         Set-Combo $Ui.CmbRT             @('Profile','On','Off') $Settings.RayTracing
         Set-Combo $Ui.CmbRTDyn          @('on','off','Profile') $Settings.D_rt_dynamic_shadows
         Set-Combo $Ui.CmbFirstPerson    @('Off','On') $Settings.FirstPerson
+        Set-Combo $Ui.CmbUltimate       @('On','Off') $Settings.Ultimate
         Set-Combo $Ui.CmbMotionBlur     @('Profile','on','off') $Settings.D_motion_blur
         Set-Combo $Ui.CmbDistantDetail  @('Balanced (Far LODs)','Performance (Far LODs)','Profile Default') $Settings.DistantDetail
         Set-Combo $Ui.CmbEffectsPreset     @('Off','Balanced','Performance') $Settings.EffectsPreset
@@ -985,17 +1059,21 @@ function Apply-ThanosUiFromSettings {
         Set-Combo $Ui.CmbSwapBuffers    @('Auto (3 buffers)','2 (Lower Latency)','3 (Smooth FG)') $Settings.SwapBuffers
         Set-Combo $Ui.CmbBufferAhead    @('Off','Measure','On') $Settings.BufferAhead
         Set-Combo $Ui.CmbSendAsPrepared @('Off','Measure','On') $Settings.SendAsPrepared
-        Set-Combo $Ui.CmbFsrFgVersion   @('Auto','3.1','4.0') $Settings.FsrFgVersion
+        Update-FrameGenVersionUi $Settings.FrameGen
         Set-Combo $Ui.CmbWaveLanes      @('Auto','32','64') $Settings.WaveLanes
         Set-Combo $Ui.CmbPreloadThreads @('Auto','Max','High (3/4 CPU)','Medium (1/2 CPU)','Low (1/4 CPU)') $Settings.PreloadThreads
         Set-Combo $Ui.CmbCpuCores       @('Fast cores','Free (Windows decides)','Title') $Settings.CpuCores
         Set-Combo $Ui.CmbKeepDrawn      @('On','All (32 GB+ RAM)','Off') $Settings.KeepDrawn
 
         Set-Combo $Ui.CmbControls          @('Mouse and keyboard','Auto','Controller only') $Settings.Controls
+        if ($Settings.Controls -eq 'Controller only' -and $Settings.Prompts -eq 'Keyboard') {
+            $Settings.Prompts = 'Xbox'
+        }
         Set-Combo $Ui.CmbPrompts           @('Keyboard','Auto (active control scheme)','PlayStation','Xbox') $(if ($Settings.Prompts -eq 'Auto') { 'Auto (active control scheme)' } else { $Settings.Prompts })
         Set-Combo $Ui.CmbVehicleAutoCenter @('Off','Auto (1.5s)','On') $Settings.VehicleAutoCenter
+        Set-Combo $Ui.CmbFontSpacing    @('Normal','Relaxed','Wide') $Settings.FontSpacing
         Set-Combo $Ui.CmbModMenu        @('On','Off') $Settings.ModMenu
-        Set-Combo $Ui.CmbUltrawide      @('Off','Auto','2560x1080 (21:9)','3440x1440 (21:9)','5120x1440 (32:9)') $Settings.Ultrawide
+        Set-Combo $Ui.CmbUltrawide      @('Off','Auto','Fill / Stretch (Full Screen)','2560x1080 (21:9)','3440x1440 (21:9)','3840x1600 (24:10)','3840x1200 (16:5)','3840x1080 (32:9)','5120x1440 (32:9)') $Settings.Ultrawide
         $Ui.TxtGameDir.Text      = $Settings.GameDir
         $Ui.TxtCacheDirCore.Text = $Settings.CacheDir
         $Ui.TxtCacheDirMgr.Text  = $Settings.CacheDir
@@ -1003,8 +1081,8 @@ function Apply-ThanosUiFromSettings {
     } finally {
         $script:ThanosApplyingUi = $false
     }
+    Apply-ThanosFontSpacing $Settings.FontSpacing
 }
-Apply-ThanosUiFromSettings
 
 # Key Bindings Editor (bin\bindings.ini)
 $BindingsPath = Join-Path $BinDir 'bindings.ini'
@@ -1086,8 +1164,9 @@ $Tooltips = @{
     BtnLaunch          = 'Saves settings, ensures cache & Cheat Menu are ready, and starts the game.'
     BtnPrecompileCore  = 'Compiles all remembered pipelines in your cache offline at adaptive full CPU speed to eliminate in-game stutters.'
     BtnSaveCore        = 'Writes your current launcher configuration to Thanos Larp.ini without launching.'
-    CmbUpscaler        = 'Temporal upscaler: Auto (DLSS on NVIDIA if installed, XeSS on Intel Arc, FSR on AMD), FSR, DLSS (NVIDIA RTX), XeSS (all GPUs), or Off (native).'
-    CmbUpscaleQuality  = 'Internal render scale before upscaling: Native (100% crispest), Quality (67%), Balanced (58%), Performance (50%).'
+    BtnStabilityFirst  = 'Sets the most stable mix from the analysed logs and saves it: Frame Generation Off, Low Latency On, Upscale Quality = Quality, High-RAM Residency Off below 40 GB of RAM. A 30 game, 60 shown cap becomes 30 (it turns frame generation on); resolution and everything else stay as they are.'
+    CmbUpscaler        = 'Temporal upscaler: Auto (DLSS on NVIDIA if installed, XeSS on Intel Arc, FSR on AMD), FSR, DLSS (NVIDIA RTX), XeSS (all GPUs), or Off (native). Set before launch: locked in the in-game menu (switching mid-game keeps memory).'
+    CmbUpscaleQuality  = 'Internal render scale before upscaling: Native (100% crispest), Quality (67%), Balanced (58%), Performance (50%). Set before launch: locked in the in-game menu. With frame generation, Quality leaves the GPU the headroom it needs; Native keeps it at ~100%.'
     CmbSharpening      = 'Post-upscale sharpening strength (0.4 is crisp without ringing; off disables extra sharpening).'
     CmbFsrVersion      = 'FidelityFX Super Resolution provider version (3.1 eliminates moving-car/shadow ghosting and is faster; FSR 4 adds ML upscaling on RX 9000 at a slight ghosting & FPS cost).'
     CmbTexDetail       = 'Texture resolution tier. Full keeps maximum texture clarity; stepping down saves VRAM.'
@@ -1097,6 +1176,7 @@ $Tooltips = @{
     CmbGI              = 'Global illumination lighting quality override (Profile uses your chosen preset).'
     CmbRT              = 'Master Ray Tracing switch (Profile keeps the console default; Off boosts FPS on weaker GPUs).'
     CmbRTDyn           = 'Ray-traced dynamic shadows on characters and moving objects.'
+    CmbUltimate        = "On: the game gets the Ultimate edition's content (the Ultimate upgrade and its add-on pack; saves made with their items need them). Off: the standard edition only. If the map, menus, cutscenes or vehicles hang, try Off."
     CmbFirstPerson     = 'Start with First-Person camera enabled (you can also toggle anytime in-game with F7).'
     CmbMotionBlur      = 'Camera and object motion blur toggle.'
     CmbDistantDetail   = 'Trims distant & sub-pixel detail (imposters, far texture mips, distant RT light shadows) without affecting nearby objects or 1% lows.'
@@ -1118,12 +1198,12 @@ $Tooltips = @{
     BtnZipLogs         = 'Bundles logs\*, Thanos Larp.ini, and settings.ini into an anonymized zip archive for sharing.'
     BtnExportSettings  = 'Exports complete F10/F3 settings.ini with comments alongside Thanos Larp launcher settings.'
     CmbFrameRate       = 'Frame rate cap. 60 is smoothest for standard monitors; Uncapped removes the FPS ceiling.'
-    CmbFrameGen        = 'Frame Generation inserts generated frames for smoother motion: FSR 2x (all GPUs), DLSS 2x/3x/4x (NVIDIA RTX), or XeSS 2x/3x/4x.'
-    CmbAntiLag         = 'Low-latency pipeline pacing: enables AMD Anti-Lag 2 on Radeon GPUs or NVIDIA Reflex on GeForce RTX GPUs automatically.'
+    CmbFrameGen        = 'Frame Generation inserts generated frames for smoother motion: FSR 2x (all GPUs), DLSS 2x/3x/4x (NVIDIA RTX), or XeSS 2x/3x/4x (Experimental: can only be used if enabled in the Launcher before pressing LAUNCH GAME; 2x on AMD/NVIDIA, 3x/4x on Intel Arc only). FSR/DLSS frame generation can also be changed in-game (F10).'
+    CmbAntiLag         = 'Low-latency pipeline pacing: enables AMD Anti-Lag 2 on Radeon GPUs or NVIDIA Reflex on GeForce RTX GPUs automatically. Anti-Lag 2 pauses while frame generation is on (paired, they caused the lock-ups in the logs); AntiLagWithFG=On in Thanos Larp.ini pairs them again.'
     CmbEvenPacing      = 'Smooths frame delivery by preventing below-cap catch-up bursts (improves 1% and 0.1% lows).'
     CmbCloseRecover    = 'Attempts safe recovery if a D3D12 command list hits a close error instead of immediately crashing.'
     CmbOverlay         = 'Start with the in-game FPS, frametime graph, RAM, and VRAM telemetry panel visible (toggle anytime with F9).'
-    CmbHighRam         = 'Uses extra system RAM to keep textures, shadow copies, upload arenas, and 768 MB snapshot pool resident longer for smoother FPS.'
+    CmbHighRam         = 'Uses extra system RAM to keep textures, shadow copies, upload arenas, and 768 MB snapshot pool resident longer for smoother FPS. Needs 40 GB of RAM or more: below that it runs Off whatever is set here.'
     CmbDirectFeed      = 'Writes the fed graphics heap directly over GPU_UPLOAD heaps on SAM/ReBAR GPUs (auto-falls back to staging copies without ReBAR).'
     CmbDStorageMB      = 'DirectStorage streaming staging buffer size in MB. 128 MB speeds up asset streaming while driving fast.'
     CmbKeptMipMB       = 'Maximum RAM cache (in MB) for kept texture mips. 2048 MB prevents repeated disk reloads during city traversal.'
@@ -1147,11 +1227,12 @@ $Tooltips = @{
     BtnSyncLocal       = 'Copies any missing cache files from your Windows LocalAppData cache folder into the active cache directory.'
     BtnPrecompileMgr   = 'Adapts and precompiles all remembered pipelines in your cache offline at adaptive CPU/RAM speed to prevent in-game stutters.'
     BtnOpenCacheMgr    = 'Open the active cache folder in Windows Explorer.'
-    CmbControls        = 'Input mode: Mouse and keyboard (native 1:1 mouse + custom binds), Auto, or Controller only.'
+    CmbControls        = 'Input mode: Mouse and keyboard (native 1:1 mouse + custom binds), Auto, or Controller only. Changing this updates Button Prompts to match.'
     CmbPrompts         = 'On-screen button icons in-game. Keyboard: keycaps of your bindings. Auto (active control scheme): follows the device you used last - keycaps for mouse & keyboard, PlayStation symbols for a DualSense/DualShock, Xbox icons for other pads (icons already on screen switch when the game next loads them). PlayStation / Xbox: always that pad.'
+    CmbFontSpacing     = 'Space between letters and lines of the launcher''s own text. Normal: as designed. Relaxed: a little more. Wide: more, for easier reading on large or high-DPI screens. Launcher only; the game is unchanged.'
     CmbVehicleAutoCenter = 'Controls vehicle camera auto-centering while driving (Off disables auto-center completely; F8 also toggles in-game).'
     CmbModMenu         = 'Enables or disables the Thanos Larp Cheat Menu (powered by Kerosene & ViceHook). Press F3 for Hub or F5 for Cheat Menu in-game.'
-    CmbUltrawide       = 'Ultrawide aspect ratio patch (Off for standard 16:9 displays, Auto, or choose a specific 21:9 / 32:9 resolution).'
+    CmbUltrawide       = 'Ultrawide screen mode: Off keeps 16:9 with side bars; Auto enables full-screen ultrawide on >16:9 displays; Fill / Stretch fills your ultrawide display edge-to-edge without black bars; 21:9 / 32:9 sizes render natively at that size (the HUD stays 16:9 in the middle), or use ultrawide\ultrawide-mod.dll if present.'
     TxtExtra           = 'Optional advanced environment overrides separated by semicolons (leave blank for defaults).'
     BtnOpenLogs        = 'Open the logs folder containing launch settings and runtime logs.'
     BtnOpenData        = 'Open the data folder containing saves, in-game settings.ini, and bindings.'
@@ -1165,6 +1246,53 @@ foreach ($tk in $Tooltips.Keys) {
         [System.Windows.Controls.ToolTipService]::SetShowDuration($ctrl, 15000)
         [System.Windows.Controls.ToolTipService]::SetBetweenShowDelay($ctrl, 150)
     }
+}
+Apply-ThanosUiFromSettings
+
+# Anti-Lag 2 and FSR frame generation together on an AMD card (DLSS picks fall back to FSR there).
+# XeSS frame generation brings its own latency library (XeLL), for which Anti-Lag 2 steps aside.
+function Test-ThanosAntiLagFgPair {
+    $fg = [string]$Ui.CmbFrameGen.SelectedItem
+    ($Hw.Vendor -eq 'AMD') -and ([string]$Ui.CmbAntiLag.SelectedItem -eq 'On') -and $fg -and ($fg -ne 'Off') -and ($fg -notlike 'XeSS*')
+}
+
+$ThanosAntiLagFgHint = 'Anti-Lag + frame generation slows memory cleanup a lot and can cause FPS drops.'
+
+# The hover tooltips of Low Latency and Frame Generation lead with the hint while both are on.
+function Update-ThanosPairingTips {
+    if (-not $Tooltips) { return }
+    $paired = Test-ThanosAntiLagFgPair
+    foreach ($name in 'CmbAntiLag', 'CmbFrameGen') {
+        $base = $Tooltips[$name]
+        $Ui[$name].ToolTip = if ($paired) { "⚠ $ThanosAntiLagFgHint`r`n`r`n$base" } else { $base }
+    }
+}
+
+# A small tooltip that pops up under $Control for 7 s, in the launcher's tooltip style with an amber border.
+function Show-ThanosHint {
+    param($Control, [string]$Text)
+    try {
+        if ($script:ThanosHintTip) { $script:ThanosHintTip.IsOpen = $false }
+        $tip = New-Object System.Windows.Controls.ToolTip
+        $style = $Win.TryFindResource([System.Windows.Controls.ToolTip])
+        if ($style) { $tip.Style = $style }
+        $tip.BorderBrush = (New-Object Windows.Media.BrushConverter).ConvertFromString('#FFB020')
+        $tip.Content = "⚠ $Text"
+        $tip.PlacementTarget = $Control
+        $tip.Placement = [System.Windows.Controls.Primitives.PlacementMode]::Bottom
+        $tip.IsOpen = $true
+        $script:ThanosHintTip = $tip
+        if (-not $script:ThanosHintTimer) {
+            $script:ThanosHintTimer = New-Object System.Windows.Threading.DispatcherTimer
+            $script:ThanosHintTimer.Interval = [TimeSpan]::FromSeconds(7)
+            $script:ThanosHintTimer.Add_Tick({
+                $script:ThanosHintTimer.Stop()
+                if ($script:ThanosHintTip) { $script:ThanosHintTip.IsOpen = $false }
+            })
+        }
+        $script:ThanosHintTimer.Stop()
+        $script:ThanosHintTimer.Start()
+    } catch { }
 }
 
 function Append-CacheLog {
@@ -1196,6 +1324,7 @@ function Pull-UiToSettings {
     $Settings.RayTracing                    = [string]$Ui.CmbRT.SelectedItem
     $Settings.D_rt_dynamic_shadows          = [string]$Ui.CmbRTDyn.SelectedItem
     $Settings.FirstPerson                   = [string]$Ui.CmbFirstPerson.SelectedItem
+    $Settings.Ultimate                      = [string]$Ui.CmbUltimate.SelectedItem
     $Settings.D_motion_blur                 = [string]$Ui.CmbMotionBlur.SelectedItem
     $Settings.DistantDetail                 = [string]$Ui.CmbDistantDetail.SelectedItem
     $Settings.EffectsPreset                 = [string]$Ui.CmbEffectsPreset.SelectedItem
@@ -1220,7 +1349,9 @@ function Pull-UiToSettings {
     $Settings.SwapBuffers                   = [string]$Ui.CmbSwapBuffers.SelectedItem
     $Settings.BufferAhead                   = [string]$Ui.CmbBufferAhead.SelectedItem
     $Settings.SendAsPrepared                = [string]$Ui.CmbSendAsPrepared.SelectedItem
-    $Settings.FsrFgVersion                  = [string]$Ui.CmbFsrFgVersion.SelectedItem
+    if ([string]$Ui.CmbFrameGen.SelectedItem -like 'FSR*' -and [string]$Ui.CmbFsrFgVersion.SelectedItem -in 'Auto','3.1','4.0') {
+        $Settings.FsrFgVersion              = [string]$Ui.CmbFsrFgVersion.SelectedItem
+    }
     $Settings.WaveLanes                     = [string]$Ui.CmbWaveLanes.SelectedItem
     $Settings.PreloadThreads                = [string]$Ui.CmbPreloadThreads.SelectedItem
     $Settings.CpuCores                      = [string]$Ui.CmbCpuCores.SelectedItem
@@ -1228,6 +1359,7 @@ function Pull-UiToSettings {
     $Settings.Controls                      = [string]$Ui.CmbControls.SelectedItem
     $Settings.Prompts                       = [string]$Ui.CmbPrompts.SelectedItem
     $Settings.VehicleAutoCenter             = [string]$Ui.CmbVehicleAutoCenter.SelectedItem
+    $Settings.FontSpacing                   = [string]$Ui.CmbFontSpacing.SelectedItem
     $Settings.ModMenu                       = [string]$Ui.CmbModMenu.SelectedItem
     $Settings.Ultrawide                     = [string]$Ui.CmbUltrawide.SelectedItem
     $Settings.Extra                         = $Ui.TxtExtra.Text.Trim()
@@ -1248,7 +1380,8 @@ function Refresh-LaunchSummary {
     }
 
     $spec = Get-ThanosLaunchSpec -Hardware $Hw -Settings $Settings -RootDir $RootDir
-    $Ui.LblLaunchSummary.Text = "$($spec.Summary)`r`nCACHE: $($spec.CacheDir)"
+    $Ui.LblLaunchSummary.Text = (@($spec.Summary, "CACHE: $($spec.CacheDir)") + @($spec.Advice | ForEach-Object { "▲ $_" })) -join "`r`n"
+    Update-ThanosPairingTips
 }
 
 function Refresh-AllStatus {
@@ -1336,6 +1469,22 @@ function Run-Precompile {
         Set-CachePathBoth $compat.ResolvedPath
     }
     $spec = Get-ThanosLaunchSpec -Hardware $Hw -Settings $Settings -RootDir $RootDir
+    $running = @(Get-Process -Name 'Thanos Larp' -ErrorAction SilentlyContinue)
+    if ($running) {
+        $ans = [Windows.MessageBox]::Show("Thanos Larp.exe is still running (saving/closing in background). Wait up to 10s for it to finish cleanly before precompiling?", 'Thanos Larp', 'YesNo', 'Warning')
+        if ($ans -ne 'Yes') { return }
+        $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+        if (@(Get-Process -Name 'Thanos Larp' -ErrorAction SilentlyContinue).Count -gt 0) {
+            [Windows.MessageBox]::Show("Thanos Larp.exe is still running. Close the game completely first, then run PRECOMPILE PIPELINES.", 'Thanos Larp', 'OK', 'Warning') | Out-Null
+            return
+        }
+    }
+    $cpCheck = Join-Path $spec.CacheDir 'pipelines\created-pipelines.bin'
+    $hasCreatedPipelines = (Test-Path -LiteralPath $cpCheck) -and ((Get-Item -LiteralPath $cpCheck).Length -gt 64)
+    if (-not $hasCreatedPipelines) {
+        $ans = [Windows.MessageBox]::Show("No recorded graphics pipeline catalog found yet (`created-pipelines.bin` is missing or empty).`n`nPrecompiling before launching can only translate shaders & compute pipelines from game archives — graphics pipelines still require launching into the Main Menu (or gameplay) once first.`n`nContinue shader/compute precompile anyway?", 'Thanos Larp — No Graphics Pipeline List Yet', 'YesNo', 'Warning')
+        if ($ans -ne 'Yes') { return }
+    }
     New-Item -ItemType Directory -Force -Path $spec.CacheDir | Out-Null
     $envLines = @(
         "`$Host.UI.RawUI.WindowTitle = 'THANOS LARP — ADAPTIVE PIPELINE PRECOMPILER'",
@@ -1357,11 +1506,10 @@ function Run-Precompile {
         }
     }
     $precompileArgs = if ($Settings.PrecompileScope -eq 'Played Pipelines Only') { 'precompile' } else { 'precompile --all' }
-    $envLines += "& '$ExePath' $precompileArgs; Write-Host ''; Read-Host '[Thanos Larp] Precompile finished. Press Enter to close'"
+    $markerBlock = "if (`$LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath '$FirstStartLaunched') -and (Test-Path -LiteralPath '$cpCheck') -and ((Get-Item -LiteralPath '$cpCheck').Length -gt 64)) { try { New-Item -ItemType Directory -Force -Path '$(Split-Path -Parent $FirstStartDone)' | Out-Null; Set-Content -LiteralPath '$FirstStartDone' -Value (Get-Date -Format 's') -Encoding UTF8 } catch {} }"
+    $envLines += "& '$ExePath' $precompileArgs; $markerBlock; Write-Host ''; Read-Host '[Thanos Larp] Precompile finished. Press Enter to close'"
     $cmdScript = $envLines -join '; '
     Start-Process powershell.exe -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $cmdScript) -WorkingDirectory $RootDir
-    # First-start guide step 3 done (the game has been launched once before).
-    if ((Test-Path -LiteralPath $FirstStartLaunched) -and -not (Test-Path -LiteralPath $FirstStartDone)) { Set-ThanosMarker $FirstStartDone }
     Append-CacheLog "Started adaptive Thanos Larp pipeline precompile targeting $($spec.CacheDir)."
 }
 
@@ -1603,7 +1751,7 @@ function Show-ThanosFirstStartGuide {
             <Run FontWeight="Bold" Text="LAUNCH THE GAME"/><Run Text=" (press the button below)."/></TextBlock>
           <TextBlock Grid.Row="1" Grid.Column="0" Text="2" FontFamily="Consolas" FontSize="26" FontWeight="Bold" Foreground="#FF3B3B"/>
           <TextBlock Grid.Row="1" Grid.Column="1" FontSize="17" Foreground="#FF6B6B" TextWrapping="Wrap" Margin="0,4,0,12">
-            <Run FontWeight="Bold" Text="CLOSE THE GAME IMMEDIATELY"/><Run Text=" once it has started (Alt+F4)."/></TextBlock>
+            <Run FontWeight="Bold" Text="LET IT REACH THE MAIN MENU"/><Run Text=" (or load into the world once so all render-phase pipelines are recorded too), then close it ("/><Run FontWeight="Bold" Text="Alt+F4"/><Run Text=") and wait ~5s."/></TextBlock>
           <TextBlock Grid.Row="2" Grid.Column="0" Text="3" FontFamily="Consolas" FontSize="26" FontWeight="Bold" Foreground="#FF3B3B"/>
           <TextBlock Grid.Row="2" Grid.Column="1" FontSize="17" Foreground="#FF6B6B" TextWrapping="Wrap" Margin="0,4,0,12">
             <Run Text="Back in this launcher, press "/><Run FontWeight="Bold" Text="PRECOMPILE PIPELINES"/><Run Text=" and "/><Run FontWeight="Bold" Text="WAIT"/><Run Text=" until its window says it is finished."/></TextBlock>
@@ -1613,10 +1761,10 @@ function Show-ThanosFirstStartGuide {
         </Grid>
         <Border x:Name="NextStep" Visibility="Collapsed" Background="#3A0D0D" BorderBrush="#FF3B3B" BorderThickness="2" Padding="12,10" Margin="0,0,0,12">
           <TextBlock Foreground="#FFFFFF" FontSize="15" FontWeight="Bold" TextWrapping="Wrap"
-                     Text="You already did steps 1 and 2. NEXT: press CANCEL, then PRECOMPILE PIPELINES (step 3)."/>
+                     Text="Pipeline list recorded! NEXT: press CANCEL, then PRECOMPILE PIPELINES (step 3) and wait until it finishes."/>
         </Border>
         <TextBlock Foreground="#8BA5C2" FontSize="12.5" TextWrapping="Wrap" Margin="0,0,0,12"
-                   Text="This message goes away by itself after you have done step 3."/>
+                   Text="This message clears automatically once PRECOMPILE PIPELINES finishes cleanly with a recorded catalog."/>
         <CheckBox x:Name="ChkNever" Foreground="#D4E6FA" FontSize="13" Margin="0,0,0,6"
                   Content="I have already done this — don't show this message again"/>
       </StackPanel>
@@ -1633,13 +1781,16 @@ function Show-ThanosFirstStartGuide {
     try {
         $dlg = [Windows.Markup.XamlReader]::Parse($xaml)
     } catch {
-        $ans = [Windows.MessageBox]::Show("FIRST START?`n`n1. Launch the game.`n2. Close it immediately.`n3. Press PRECOMPILE PIPELINES and wait until it is finished.`n4. Launch the game again.`n`nLaunch now?", 'Thanos Larp — First Start', 'OKCancel', 'Warning')
+        $ans = [Windows.MessageBox]::Show("FIRST START?`n`n1. Launch the game.`n2. Wait until the Main Menu (or load into the world once), then press Alt+F4 and wait ~5s.`n3. Press PRECOMPILE PIPELINES and wait until it finishes.`n4. Launch the game again.`n`nLaunch now?", 'Thanos Larp — First Start', 'OKCancel', 'Warning')
         return ($ans -eq 'OK')
     }
     try { $dlg.Owner = $Win } catch {}
     $chk = $dlg.FindName('ChkNever')
-    # Launched before but not precompiled yet: point at step 3, and launching is the exception, not step 1.
-    if (Test-Path -LiteralPath $FirstStartLaunched) {
+    $resolvedCache = Resolve-ThanosCacheRoot $Settings.CacheDir
+    $cpFile = if ($resolvedCache) { Join-Path $resolvedCache 'pipelines\created-pipelines.bin' } else { '' }
+    $hasCatalog = $cpFile -and (Test-Path -LiteralPath $cpFile) -and ((Get-Item -LiteralPath $cpFile).Length -gt 64)
+    # Launched before with a recorded pipeline catalog: point at step 3.
+    if ((Test-Path -LiteralPath $FirstStartLaunched) -and $hasCatalog) {
         $dlg.FindName('NextStep').Visibility = 'Visible'
         $dlg.FindName('BtnGo').Content = 'LAUNCH ANYWAY'
         $dlg.FindName('BtnGo').IsDefault = $false
@@ -1683,10 +1834,18 @@ function Start-ThanosGame {
     if (($spec.Game['upscaler'] -eq 'xess' -or $spec.Env.Contains('THANOS_XESS_FG')) -and -not (Ensure-ThanosXess)) {
         [Windows.MessageBox]::Show("Intel XeSS SDK could not be downloaded. Falling back to FSR for this launch.", 'Thanos Larp', 'OK', 'Warning') | Out-Null
         if ($spec.Game['upscaler'] -eq 'xess') { $spec.Game['upscaler'] = 'fsr' }
-        if ($spec.Env.Contains('THANOS_XESS_FG')) { $spec.Env.Remove('THANOS_XESS_FG'); $spec.Game['frame_generation'] = '2x'; $spec.Game['frame_generator'] = 'fsr' }
+        if ($spec.Env.Contains('THANOS_XESS_FG')) {
+            $spec.Env.Remove('THANOS_XESS_FG'); $spec.Game['frame_generation'] = '2x'; $spec.Game['frame_generator'] = 'fsr'
+            # As Get-ThanosLaunchSpec sets it for FSR frame generation on Radeon.
+            if ($Hw.Vendor -eq 'AMD') { $spec.Env['THANOS_FSR_FG_PROXY'] = '1' }
+        }
     }
 
     Write-GameSettingsFile -TitleId $title.TitleId -GameMap $spec.Game
+    if ($spec.Env.Contains('THANOS_ULTRAWIDE_DLL') -and $spec.UwSize -match '^(\d+)x(\d+)$') {
+        $uwIni = Join-Path (Split-Path -Parent $spec.Env['THANOS_ULTRAWIDE_DLL']) 'uw-options.ini'
+        [IO.File]::WriteAllText($uwIni, "[Options]`r`nWidth=$($Matches[1])`r`nHeight=$($Matches[2])`r`n")
+    }
 
     Get-ChildItem env: | Where-Object Name -match '^THANOS_' | ForEach-Object { Remove-Item "env:$($_.Name)" }
     $env:THANOS_GAME_DIR  = $Settings.GameDir
@@ -1706,8 +1865,10 @@ function Start-ThanosGame {
         "Thanos Larp | $($Hw.Cpu) | $($Hw.Threads) threads | $($Hw.RamGB) GB RAM | $($Hw.Gpu) $($Hw.Gen) $($Hw.VramGB) GB",
         $spec.Summary,
         "cache: $($spec.CacheDir)",
-        "command: $($spec.Cmd -join ' ')"
+        "command: $($spec.Cmd -join ' ')",
+        "memory limit: $($Hw.CommitLimitGB) GB (RAM + page file) | page file grows: $($Hw.PagefileGrows)"
     ) +
+    @($spec.Advice | ForEach-Object { "advice: $_" }) +
     ($spec.Game.GetEnumerator() | Sort-Object Name | ForEach-Object { "game: $($_.Name) = $($_.Value)" }) +
     (Get-ChildItem env: | Where-Object Name -match '^THANOS_' | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) |
     Set-Content -LiteralPath (Join-Path $logsDir "settings-$stamp.txt") -Encoding UTF8
@@ -1720,6 +1881,7 @@ function Start-ThanosGame {
     if (-not (Test-Path -LiteralPath $FirstStartLaunched)) { Set-ThanosMarker $FirstStartLaunched }
     $Ui.FooterRight.Text = "LAUNCHED // LOG: run-$stamp.log"
     Append-CacheLog "Launched game with cache $($spec.CacheDir)."
+    foreach ($a in @($spec.Advice)) { if ($a -notlike 'UPSCALER:*') { Append-CacheLog $a } }
 }
 
 # Wire navigation
@@ -1833,6 +1995,27 @@ $Ui.BtnLaunch.Add_Click({ Start-ThanosGame })
 $Ui.BtnPrecompileCore.Add_Click({ Run-Precompile })
 $Ui.BtnPrecompileMgr.Add_Click({ Run-Precompile })
 $Ui.BtnSaveCore.Add_Click({ Save-AllConfig; Refresh-AllStatus; $Ui.FooterRight.Text = "CONFIG SAVED TO Thanos Larp.ini" })
+$Ui.BtnStabilityFirst.Add_Click({
+    # The settings with no lock-up in the analysed logs: no frame generation (no generated-frame
+    # work or Anti-Lag 2 pairing), GPU headroom from the Quality render scale, and High-RAM
+    # residency only where 40 GB of RAM can carry it.
+    $script:ThanosApplyingUi = $true
+    try {
+        $Ui.CmbFrameGen.SelectedItem       = 'Off'
+        Update-FrameGenVersionUi 'Off'
+        $Ui.CmbAntiLag.SelectedItem        = 'On'
+        $Ui.CmbUpscaleQuality.SelectedItem = 'Quality'
+        if ($Hw.RamGB -lt 40) { $Ui.CmbHighRam.SelectedItem = 'Off' }
+        # '30 game, 60 shown' turns frame generation on by itself: the same game rate without it.
+        $fg30Cap = ([string]$Ui.CmbFrameRate.SelectedItem -eq '30 game, 60 shown')
+        if ($fg30Cap) { $Ui.CmbFrameRate.SelectedItem = '30' }
+    } finally {
+        $script:ThanosApplyingUi = $false
+    }
+    Save-AllConfig
+    Refresh-AllStatus
+    $Ui.FooterRight.Text = "STABILITY FIRST: FG OFF, LOW LATENCY ON, QUALITY$(if ($Hw.RamGB -lt 40) { ', RAM PERF OFF' })$(if ($fg30Cap) { ', 30 FPS CAP' }) // SAVED"
+})
 
 $Ui.BtnOpenLogs.Add_Click({ $d = Join-Path $RootDir 'logs'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Start-Process explorer.exe "`"$d`"" })
 $Ui.BtnOpenData.Add_Click({ $d = Join-Path $RootDir 'data'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Start-Process explorer.exe "`"$d`"" })
@@ -1845,17 +2028,55 @@ $Ui.BtnImportLauncher.Add_Click({ try { Import-ThanosLauncherSettings } catch { 
 $Ui.BtnOpenLogsCore.Add_Click({ $d = Join-Path $RootDir 'logs'; New-Item -ItemType Directory -Force -Path $d | Out-Null; Start-Process explorer.exe "`"$d`"" })
 
 # Live summary refresh on combo changes (0 disk I/O — instant!)
+$Ui.CmbControls.Add_SelectionChanged({
+    if (-not $script:ThanosApplyingUi) {
+        $script:ThanosApplyingUi = $true
+        try {
+            $pairedPrompt = switch ([string]$Ui.CmbControls.SelectedItem) {
+                'Mouse and keyboard' { 'Keyboard' }
+                'Auto'               { 'Auto (active control scheme)' }
+                'Controller only'    { 'Xbox' }
+                default              { $null }
+            }
+            if ($pairedPrompt) { $Ui.CmbPrompts.SelectedItem = $pairedPrompt }
+        } finally {
+            $script:ThanosApplyingUi = $false
+        }
+    }
+    Refresh-LaunchSummary
+})
+$Ui.CmbFrameGen.Add_SelectionChanged({
+    if (-not $script:ThanosApplyingUi) {
+        Update-FrameGenVersionUi ([string]$Ui.CmbFrameGen.SelectedItem)
+        Refresh-LaunchSummary
+    }
+})
+# Turning Anti-Lag on with frame generation, or frame generation on with Anti-Lag: the hint pops up
+# under the control just changed (Test-ThanosAntiLagFgPair).
+foreach ($pairName in 'CmbAntiLag', 'CmbFrameGen') {
+    $Ui[$pairName].Add_SelectionChanged({
+        param($sender, $e)
+        if ($script:ThanosApplyingUi) { return }
+        if (Test-ThanosAntiLagFgPair) { Show-ThanosHint $sender $ThanosAntiLagFgHint }
+    })
+}
 foreach ($cbName in @(
     'CmbProfile','CmbConsole','CmbResolution','CmbWindow','CmbIntro','CmbCompileCore','CmbPrecompileScope',
     'CmbUpscaler','CmbUpscaleQuality','CmbSharpening','CmbFsrVersion','CmbTexDetail','CmbTexStreaming','CmbAniso','CmbMipBias',
-    'CmbGI','CmbRT','CmbRTDyn','CmbFirstPerson','CmbMotionBlur','CmbDistantDetail','CmbEffectsPreset','CmbLightingPreset','CmbReflectionQuality','CmbVignette','CmbDepthOfField','CmbLanguage',
-    'CmbFrameRate','CmbFrameGen','CmbAntiLag','CmbEvenPacing','CmbCloseRecover','CmbOverlay',
+    'CmbGI','CmbRT','CmbRTDyn','CmbFirstPerson','CmbUltimate','CmbMotionBlur','CmbDistantDetail','CmbEffectsPreset','CmbLightingPreset','CmbReflectionQuality','CmbVignette','CmbDepthOfField','CmbLanguage',
+    'CmbFrameRate','CmbAntiLag','CmbEvenPacing','CmbCloseRecover','CmbOverlay',
     'CmbHighRam','CmbDirectFeed','CmbDStorageMB','CmbKeptMipMB','CmbCrashFix','CmbAsyncSaves','CmbCrashData',
     'CmbSwapBuffers','CmbBufferAhead','CmbSendAsPrepared','CmbFsrFgVersion','CmbWaveLanes','CmbPreloadThreads','CmbCpuCores','CmbKeepDrawn',
-    'CmbControls','CmbPrompts','CmbVehicleAutoCenter','CmbModMenu','CmbUltrawide'
+    'CmbPrompts','CmbVehicleAutoCenter','CmbModMenu','CmbUltrawide'
 )) {
     $Ui[$cbName].Add_SelectionChanged({ Refresh-LaunchSummary })
 }
+
+$Ui.CmbFontSpacing.Add_SelectionChanged({
+    if ($script:ThanosApplyingUi) { return }
+    $Settings.FontSpacing = [string]$Ui.CmbFontSpacing.SelectedItem
+    Apply-ThanosFontSpacing $Settings.FontSpacing
+})
 
 $Ui.TxtCacheDirCore.Add_LostFocus({ if ($Ui.TxtCacheDirMgr.Text -ne $Ui.TxtCacheDirCore.Text) { $Ui.TxtCacheDirMgr.Text = $Ui.TxtCacheDirCore.Text }; Refresh-AllStatus })
 $Ui.TxtCacheDirMgr.Add_LostFocus({ if ($Ui.TxtCacheDirCore.Text -ne $Ui.TxtCacheDirMgr.Text) { $Ui.TxtCacheDirCore.Text = $Ui.TxtCacheDirMgr.Text }; Refresh-AllStatus })

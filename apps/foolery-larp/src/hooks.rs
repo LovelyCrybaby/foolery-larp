@@ -2,7 +2,126 @@
 //! the build is `foolery_game::hooks`, the detours are the loader's, and
 //! what a hook learns goes to the graphics side.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
+static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+static FALLBACKS: AtomicU64 = AtomicU64::new(0);
+static FAST_HITS: AtomicU64 = AtomicU64::new(0);
+static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
+static WAKE_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUT_HITS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Installs the native fence wait on the supported retail build unless disabled via FOOLERY_OPT_FENCE_WAIT=0.
+pub fn fence_wait(blake3_hex: &str, base: usize) {
+    if !foolery_hle::opt_fence_wait() {
+        return;
+    }
+    let Some(hook) = foolery_game::hooks::hooks(blake3_hex).and_then(|h| h.fence_wait) else {
+        tracing::debug!("hook: fence wait is unavailable for this build");
+        return;
+    };
+    DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let f = hook.wait;
+    // SAFETY: this build's entry and signature are known, and the title
+    // has not started yet.
+    match unsafe {
+        foolery_loader::detour(
+            base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+#[repr(C)]
+struct FenceDesc {
+    context: usize,
+    compare: usize,
+}
+
+fn fence_reached(observed: u64, expected: u64) -> bool {
+    observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
+}
+
+extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
+    let fallback = || {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        type Original = extern "system" fn(*const c_void, u64, *const FenceDesc, u8);
+        // SAFETY: the installed detour saved the original with this ABI.
+        let original: Original = unsafe { std::mem::transmute(FENCE_WAIT_ORIG.load(Ordering::Acquire)) };
+        original(obj, expected, desc, mode);
+    };
+    if obj.is_null() || desc.is_null() {
+        return fallback();
+    }
+    // SAFETY: the title passes a live descriptor for this call.
+    let desc = unsafe { &*desc };
+    if desc.context != 0 || desc.compare != DEFAULT_COMPARE.load(Ordering::Relaxed) {
+        return fallback();
+    }
+    type Address = extern "system" fn(*const c_void) -> u64;
+    // SAFETY: the title's live fence object has an address method at slot 12.
+    let get_address: Address = unsafe {
+        let vtable = *obj.cast::<*const usize>();
+        std::mem::transmute(*vtable.add(0x60 / size_of::<usize>()))
+    };
+    let addr = get_address(obj);
+    if addr == 0 || addr & 7 != 0 {
+        return fallback();
+    }
+    // SAFETY: the fence owns this aligned qword throughout the call.
+    let value = unsafe { &*(addr as *const AtomicU64) };
+    let mut observed = value.load(Ordering::Acquire);
+    if observed == u64::MAX {
+        return fallback();
+    }
+    if fence_reached(observed, expected) {
+        FAST_HITS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            SPIN_HITS.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+    }
+    loop {
+        // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
+        let woken = unsafe { foolery_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        observed = value.load(Ordering::Acquire);
+        if observed == u64::MAX {
+            return fallback();
+        }
+        if fence_reached(observed, expected) {
+            let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
+            let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {
+                tracing::info!(
+                    fast_hits = FAST_HITS.load(Ordering::Relaxed),
+                    spin_hits = SPIN_HITS.load(Ordering::Relaxed),
+                    wake_hits = WAKE_HITS.load(Ordering::Relaxed),
+                    timeout_hits = TIMEOUT_HITS.load(Ordering::Relaxed),
+                    timeouts = TIMEOUTS.load(Ordering::Relaxed),
+                    fallbacks = FALLBACKS.load(Ordering::Relaxed),
+                    "hook: title fence wait counters"
+                );
+            }
+            return;
+        }
+        if !woken {
+            TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
 
 /// Patches the title's constant buffer uploads in the image at `base` to
 /// allocate on 256 bytes of the transient pool, if it is a build we have
@@ -44,11 +163,123 @@ pub fn constant_uploads(blake3_hex: &str, base: usize) {
 /// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    let surface_64k = |sw: u32, sh: u32| -> u64 {
-        u64::from(sw.div_ceil(128)) * u64::from(sh.div_ceil(128)) * 65_536
+    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+}
+
+/// The UI pool for two `legacy` UI surfaces and two `output` targets ([`ui_pool_bytes_for`]).
+pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
+    let surface_64k = |(width, height): (u32, u32)| -> u64 {
+        u64::from(width.div_ceil(128)) * u64::from(height.div_ceil(128)) * 65_536
     };
-    let total = surface_64k(3840, 2160) * 2 + surface_64k(w, h) * 2;
+    let total = surface_64k(legacy) * 2 + surface_64k(output) * 2;
     total.next_multiple_of(2 << 20) as u32
+}
+
+const UW_RETAIL_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+
+/// The settings collection's copy (`0x1D70750`), which every settings store
+/// goes through (the init's apply, the runtime updates, the backups): its
+/// last store of the video block and the `vzeroupper` after it (11 bytes).
+/// The video settings start at collection `+0x450`, so the legacy UI flag is
+/// at `+0x638` (settings `+0x1E8`, byte), the legacy UI size at
+/// `+0x63C/+0x640` (`+0x1EC/+0x1F0`) and the output size at `+0x654/+0x658`
+/// (`+0x204/+0x208`).
+const SETTINGS_COPY: u32 = 0x01d7_0b98;
+const STOCK_SETTINGS_COPY: &str = "9d8829e6720f7624fd7004b8905ccfd6e1d9c6610ec186100f8350e091344038";
+const SETTINGS_COPY_LEN: usize = 11;
+/// Padding (`int3`, 60 bytes from `0x55FF284`) between two functions, inside
+/// the mapped code.
+const SETTINGS_CAVE: u32 = 0x055f_f285;
+const SETTINGS_CAVE_LEN: usize = 59;
+
+/// Our code for the cave: the copy's store (as `vmovdqu`, the same store),
+/// then the three settings as Series S has them, with `output` as the output
+/// and `legacy` as the UI's authored size, and the jump back after the patched site.
+fn settings_cave_bytes(output: (u32, u32), legacy: (u32, u32)) -> anyhow::Result<Vec<u8>> {
+    let pair = |w: u32, h: u32| (u64::from(h) << 32 | u64::from(w)).to_le_bytes();
+    let mut cave = Vec::with_capacity(SETTINGS_CAVE_LEN);
+    cave.extend_from_slice(&[0xc5, 0xfe, 0x7f, 0x86, 0x38, 0x06, 0, 0]); // vmovdqu [rsi+0x638], ymm0
+    cave.extend_from_slice(&[0xc6, 0x86, 0x38, 0x06, 0, 0, 0x01]); // mov byte [rsi+0x638], 1
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, legacy size
+    cave.extend_from_slice(&pair(legacy.0, legacy.1));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x3c, 0x06, 0, 0]); // mov [rsi+0x63c], rax
+    cave.extend_from_slice(&[0x48, 0xb8]); // mov rax, output size
+    cave.extend_from_slice(&pair(output.0, output.1));
+    cave.extend_from_slice(&[0x48, 0x89, 0x86, 0x54, 0x06, 0, 0]); // mov [rsi+0x654], rax
+    cave.extend_from_slice(&[0xc5, 0xf8, 0x77]); // vzeroupper
+    let back = i64::from(SETTINGS_COPY) + SETTINGS_COPY_LEN as i64 - (i64::from(SETTINGS_CAVE) + cave.len() as i64 + 5);
+    cave.push(0xe9); // jmp back
+    cave.extend_from_slice(&i32::try_from(back)?.to_le_bytes());
+    anyhow::ensure!(cave.len() <= SETTINGS_CAVE_LEN, "settings cave code too long");
+    Ok(cave)
+}
+
+/// `jmp cave` and NOPs over the copy's last store.
+fn settings_copy_bytes() -> anyhow::Result<[u8; SETTINGS_COPY_LEN]> {
+    let mut site = [0x90; SETTINGS_COPY_LEN];
+    site[0] = 0xe9;
+    let to = i64::from(SETTINGS_CAVE) - (i64::from(SETTINGS_COPY) + 5);
+    site[1..5].copy_from_slice(&i32::try_from(to)?.to_le_bytes());
+    Ok(site)
+}
+
+/// Native ultrawide output (Darner's native output profile, GPL-3.0-or-later, by way of
+/// larp 1.3.0): the title's SDR display mode, its temporal scale and its UI pool are set for
+/// `output`, and every settings store keeps the legacy (16:9, 3840x2160) UI layout with the
+/// wide output size. Each change is checked against the stock bytes first; one difference
+/// changes nothing. The UI keeps its 16:9 layout in the middle of the wide picture.
+///
+/// # Safety
+/// `base` is the mapped title image; no title thread runs yet.
+pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == UW_RETAIL_BUILD, "unsupported build for native ultrawide output");
+    let legacy = (3840, 2160);
+    let mode = base + 0x0615_c100;
+    let scale = base + 0x028f_1e7e;
+    let (pool, stock_pool) = if series_s {
+        (base + 0x0247_ad45, [0xb8, 0, 0, 0x20, 5])
+    } else {
+        (base + 0x0247_ad4a, [0xb9, 0, 0, 0, 4])
+    };
+    // SAFETY: the caller holds the mapped retail image, identified above; every
+    // write below checks the stock bytes first.
+    unsafe {
+        let stock_mode = (mode as *const [u8; 16]).read_unaligned();
+        anyhow::ensure!(
+            blake3::hash(&stock_mode).to_hex().as_str() == "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf",
+            "unexpected SDR mode"
+        );
+        let stock_scale = (2.0f32 / 3.0).to_le_bytes();
+        anyhow::ensure!((scale as *const [u8; 4]).read_unaligned() == stock_scale, "unexpected temporal scale");
+        anyhow::ensure!((pool as *const [u8; 5]).read_unaligned() == stock_pool, "unexpected UI pool");
+        let copy = base + SETTINGS_COPY as usize;
+        let cave = base + SETTINGS_CAVE as usize;
+        let stock_copy = (copy as *const [u8; SETTINGS_COPY_LEN]).read_unaligned();
+        anyhow::ensure!(blake3::hash(&stock_copy).to_hex().as_str() == STOCK_SETTINGS_COPY, "unexpected settings copy");
+        let code = settings_cave_bytes(output, legacy)?;
+        let jump = settings_copy_bytes()?;
+        anyhow::ensure!(
+            (cave as *const [u8; SETTINGS_CAVE_LEN]).read_unaligned() == [0xcc; SETTINGS_CAVE_LEN],
+            "unexpected settings padding"
+        );
+        let mut new_mode = stock_mode;
+        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
+        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        let mut new_pool = stock_pool;
+        new_pool[1..].copy_from_slice(&ui_pool_bytes_for_layout(legacy, output).to_le_bytes());
+        foolery_loader::patch(cave, &[0xcc; SETTINGS_CAVE_LEN][..code.len()], &code)?;
+        foolery_loader::patch(copy, &stock_copy, &jump)?;
+        foolery_loader::patch(mode, &stock_mode, &new_mode)?;
+        foolery_loader::patch(scale, &stock_scale, &1.0f32.to_le_bytes())?;
+        foolery_loader::patch(pool, &stock_pool, &new_pool)?;
+    }
+    tracing::info!(
+        width = output.0,
+        height = output.1,
+        pool_mb = ui_pool_bytes_for_layout(legacy, output) >> 20,
+        "hook: native ultrawide output (display mode, temporal scale, UI pool and settings copy patched)"
+    );
+    Ok(())
 }
 
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
@@ -102,7 +333,23 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
 
 #[cfg(test)]
 mod ui_pool_tests {
-    use super::ui_pool_bytes_for;
+    use super::{settings_cave_bytes, ui_pool_bytes_for, ui_pool_bytes_for_layout};
+
+    #[test]
+    fn ui_pool_and_settings_cave_cover_the_ultrawide_presets() {
+        for (output, authored_pool) in [
+            ((2560, 1080), 88 << 20),
+            ((3840, 1080), 98 << 20),
+            ((3840, 1200), 102 << 20),
+            ((3840, 1600), 114 << 20),
+        ] {
+            assert_eq!(ui_pool_bytes_for(output.0, output.1), authored_pool, "{output:?}");
+            let cave = settings_cave_bytes(output, (3840, 2160)).unwrap();
+            assert!(!cave.is_empty() && cave.len() <= super::SETTINGS_CAVE_LEN, "{output:?}");
+        }
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (5120, 1440)), 124 << 20);
+    }
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
@@ -118,9 +365,15 @@ mod ui_pool_tests {
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`foolery_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// was not enough for Series X at 3840x2160 with every quality option at
+/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
+/// `+0x2473E88` on every start (larp #4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -826,7 +1079,29 @@ extern "system" fn phases_created() -> u64 {
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
     let result = original();
     foolery_hle::modules::d3d12x::wait_until_all_made();
+    after_load_reset();
     result
+}
+
+/// `FOOLERY_LOAD_RESET=1` (larp RC2's, from jaxe, GPL-3.0-or-later; opt-in): after the title built its render
+/// phases (a loading screen's end), its frame reset once, 5 s later, at most once a minute, as an F10 change of a
+/// restart-list option does. Some starts have flickering shadows or lights after a load that such a reset cures;
+/// it costs the reset's hitch.
+fn after_load_reset() {
+    use std::sync::atomic::AtomicU64;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !std::env::var("FOOLERY_LOAD_RESET").is_ok_and(|v| matches!(v.trim(), "1" | "on")) {
+        return;
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    if now.saturating_sub(LAST.load(Ordering::Relaxed)) < 60 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let _ = std::thread::Builder::new().name("foolery load reset".into()).spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        foolery_hle::settings::reset_frame("after a load");
+    });
 }
 
 /// Detours the routine that builds the title's render phases in the image
@@ -850,10 +1125,40 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
+/// Registers the calling thread once with Windows MMCSS (`Games`) for
+/// low-jitter input and tick wakeups without touching background thread priorities.
+fn promote_game_tick_mmcss() {
+    std::thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    DONE.with(|done| {
+        if done.get() {
+            return;
+        }
+        done.set(true);
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        type AvSet = unsafe extern "system" fn(*const u16, *mut u32) -> isize;
+        // SAFETY: standard Windows system DLL lookup and static UTF-16 task name.
+        unsafe {
+            let avrt = LoadLibraryA(c"avrt.dll".as_ptr().cast());
+            if avrt.is_null() {
+                return;
+            }
+            if let Some(f) = GetProcAddress(avrt, c"AvSetMmThreadCharacteristicsW".as_ptr().cast()) {
+                let set_mm: AvSet = std::mem::transmute(f);
+                let task: Vec<u16> = "Games\0".encode_utf16().collect();
+                let mut index = 0u32;
+                let _ = set_mm(task.as_ptr(), &mut index);
+            }
+        }
+    });
+}
+
 /// In place of `frame_game_state_ingame_tick_q(state)`: the function,
 /// between the driver's sleep with the start of a frame's simulation and
 /// that simulation's end (`foolery_gpu::reflex`).
 extern "system" fn ingame_ticking(state: usize) -> usize {
+    promote_game_tick_mmcss();
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
     foolery_hle::reflex::tick_begin();
@@ -873,6 +1178,7 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// title's frame reset (`foolery_gpu::dlss` `render_frame_begins`), then
 /// the function, which posts the item the submit thread runs.
 extern "system" fn frame_token_posting(token: u64) -> u64 {
+    promote_game_tick_mmcss();
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
     foolery_hle::reflex::frame_posted(token);
@@ -2455,5 +2761,34 @@ mod ads_stream_tests {
         // When engine shrinks `scale` during ADS (0.25 vs hipfire 1.0), restore up toward hipfire
         let (eff, boosted) = ads_compensated_scale(100.0, 0.25, 0.44, 1.0);
         assert!(boosted && (eff - 1.0).abs() < 1e-4, "eff={eff}");
+    }
+}
+
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (larp #4585).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
+}
+
+#[cfg(test)]
+mod fence_wait_tests {
+    use super::fence_reached;
+
+    #[test]
+    fn fence_wait_uses_the_titles_wrapping_comparison() {
+        assert!(fence_reached(42, 42));
+        assert!(!fence_reached(41, 42));
+        assert!(fence_reached(1, u64::MAX - 1));
+        assert!(!fence_reached(0x0080_0000_0000_0000, 0));
     }
 }

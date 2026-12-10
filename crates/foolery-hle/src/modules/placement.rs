@@ -234,6 +234,8 @@ pub fn start() {
         #[cfg(feature = "diagnostics")]
         foolery_gpu::on_report(report);
     }
+    boost_start();
+    clamp_start();
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -563,6 +565,211 @@ pub extern "system" fn SetThreadGroupAffinity(
     }
 }
 
+/// What `FOOLERY_TITLE_PRIO_CLAMP` asks for (`THANOS_TITLE_PRIO_CLAMP`): on
+/// (`1`), a title image's `SetThreadPriority` above "above normal"
+/// (`THREAD_PRIORITY_HIGHEST` 2 up to `THREAD_PRIORITY_TIME_CRITICAL` 15) is
+/// passed on as "above normal" (1), so the title's threads cannot starve the
+/// layer's recording, pipeline and copy threads that run at normal or above
+/// normal priority (priority inversion: a title thread spinning at highest
+/// waits on work one of ours has not been given the processor to finish).
+/// Background-mode requests (`THREAD_MODE_BACKGROUND_*`) and lower
+/// priorities pass as asked. Off (unset/`0`) passes every call as asked.
+/// From victory-bogdy's build.
+fn clamp_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("FOOLERY_TITLE_PRIO_CLAMP")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
+/// `THREAD_PRIORITY_ABOVE_NORMAL`.
+const ABOVE_NORMAL: i32 = 1;
+/// `THREAD_PRIORITY_TIME_CRITICAL`, the highest single priority value.
+const TIME_CRITICAL: i32 = 15;
+
+/// The priority a title image's `SetThreadPriority` is passed on with.
+fn clamped_priority(asked: i32, clamp: bool) -> i32 {
+    if clamp && asked > ABOVE_NORMAL && asked <= TIME_CRITICAL { ABOVE_NORMAL } else { asked }
+}
+
+/// The title's `SetThreadPriority` calls: all, those clamped.
+static PRIORITY_CALLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A title image's priority for a thread: the host's call, clamped to
+/// "above normal" under `FOOLERY_TITLE_PRIO_CLAMP` ([`clamp_on`]).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let clamp = clamp_on();
+    let passed = clamped_priority(priority, clamp);
+    if clamp {
+        PRIORITY_CALLS[0].fetch_add(1, Relaxed);
+        if passed != priority && PRIORITY_CALLS[1].fetch_add(1, Relaxed) == 0 {
+            tracing::info!(
+                asked = priority,
+                passed,
+                "thread priority (FOOLERY_TITLE_PRIO_CLAMP=1): the title asked a thread above \
+                 \"above normal\"; passed on as above normal (said once)"
+            );
+        }
+    }
+    set(thread, passed)
+}
+
+fn clamp_start() {
+    if !clamp_on() {
+        return;
+    }
+    tracing::info!(
+        "thread priority (FOOLERY_TITLE_PRIO_CLAMP=1): the title's threads run at \"above normal\" at most"
+    );
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn at_crt_exit() {
+        let _ = std::panic::catch_unwind(|| {
+            tracing::info!(
+                calls = PRIORITY_CALLS[0].load(Relaxed),
+                clamped = PRIORITY_CALLS[1].load(Relaxed),
+                "thread priority (FOOLERY_TITLE_PRIO_CLAMP=1, at exit): the title's SetThreadPriority calls"
+            );
+        });
+    }
+    // SAFETY: registers a function of ours with the C runtime.
+    unsafe { atexit(at_crt_exit) };
+}
+
+/// What `FOOLERY_PRIORITY_BOOST` asks for about the title's
+/// `SetProcessPriorityBoost` (the title turns the host's wake boost off for
+/// the whole process at its start, so the layer's threads lose it too):
+/// unset/`0`, passed on as asked; `report`, counted and said, passed on as
+/// asked; `keep`, a call asking to turn the boost off is answered done and
+/// not passed on (counted), so the boost stays on as on any Windows
+/// process; a call asking it on is passed on. Ported from larp 1.3.0
+/// (GimzzyLarp).
+#[derive(Clone, Copy, PartialEq)]
+enum Boost {
+    Off,
+    Report,
+    Keep,
+}
+
+fn boost_mode() -> Boost {
+    static MODE: OnceLock<Boost> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("FOOLERY_PRIORITY_BOOST").as_deref().map(str::trim) {
+        Err(_) | Ok("") | Ok("0") => Boost::Off,
+        Ok("report") => Boost::Report,
+        Ok("keep") => Boost::Keep,
+        Ok(other) => {
+            tracing::warn!("priority boost: FOOLERY_PRIORITY_BOOST={other} is neither report nor keep; off");
+            Boost::Off
+        }
+    })
+}
+
+fn boost_text() -> &'static str {
+    match boost_mode() {
+        Boost::Off => "unset",
+        Boost::Report => "report",
+        Boost::Keep => "keep",
+    }
+}
+
+/// The title's `SetProcessPriorityBoost` calls: all, those asking the boost
+/// off, those not passed on.
+static BOOST_CALLS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether this process's wake boost is off now (`None`: not told).
+fn boost_now() -> Option<bool> {
+    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+    let get = host!("kernel32.dll", "GetProcessPriorityBoost": extern "system" fn(*mut c_void, *mut i32) -> i32);
+    let mut disabled = 0i32;
+    (get(process, &mut disabled) != 0).then_some(disabled != 0)
+}
+
+fn boost_now_text() -> &'static str {
+    match boost_now() {
+        Some(true) => "off",
+        Some(false) => "on",
+        None => "not told",
+    }
+}
+
+/// The title's `SetProcessPriorityBoost` ([`Boost`]).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32);
+    let mode = boost_mode();
+    if mode == Boost::Off {
+        return set(process, disable);
+    }
+    BOOST_CALLS[0].fetch_add(1, Relaxed);
+    if disable != 0 {
+        BOOST_CALLS[1].fetch_add(1, Relaxed);
+    }
+    let own = {
+        let id = host!("kernel32.dll", "GetProcessId": extern "system" fn(*mut c_void) -> u32)(process);
+        id != 0 && id == host!("kernel32.dll", "GetCurrentProcessId": extern "system" fn() -> u32)()
+    };
+    if disable != 0 && mode == Boost::Keep {
+        BOOST_CALLS[2].fetch_add(1, Relaxed);
+        tracing::info!(
+            disable,
+            own_process = own,
+            calls = BOOST_CALLS[0].load(Relaxed),
+            boost_now = boost_now_text(),
+            "priority boost (FOOLERY_PRIORITY_BOOST=keep): the title's SetProcessPriorityBoost asks the wake boost off; \
+             answered done, not passed on"
+        );
+        return 1;
+    }
+    let done = set(process, disable);
+    tracing::info!(
+        disable,
+        own_process = own,
+        done,
+        calls = BOOST_CALLS[0].load(Relaxed),
+        boost_now = boost_now_text(),
+        "priority boost (FOOLERY_PRIORITY_BOOST={}): the title's SetProcessPriorityBoost, passed on as asked",
+        boost_text()
+    );
+    done
+}
+
+/// Says `FOOLERY_PRIORITY_BOOST`'s mode and has its line said at exit.
+fn boost_start() {
+    if boost_mode() == Boost::Off {
+        return;
+    }
+    tracing::info!(
+        "priority boost (FOOLERY_PRIORITY_BOOST={}): {}; the process's wake boost is {} now",
+        boost_text(),
+        if boost_mode() == Boost::Keep {
+            "the title's calls asking the wake boost off are answered done and not passed on"
+        } else {
+            "the title's calls are counted and passed on as asked"
+        },
+        boost_now_text()
+    );
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn at_crt_exit() {
+        let _ = std::panic::catch_unwind(|| {
+            tracing::info!(
+                "priority boost (FOOLERY_PRIORITY_BOOST={}, at exit): the title's SetProcessPriorityBoost calls {}, asking \
+                 the boost off {}, not passed on {}; the process's wake boost is {} now",
+                boost_text(),
+                BOOST_CALLS[0].load(Relaxed),
+                BOOST_CALLS[1].load(Relaxed),
+                BOOST_CALLS[2].load(Relaxed),
+                boost_now_text()
+            )
+        });
+    }
+    // SAFETY: registers a function of ours with the C runtime.
+    unsafe { atexit(at_crt_exit) };
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "placement",
@@ -572,6 +779,31 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+            hle_export!(SetProcessPriorityBoost),
+        ],
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::clamped_priority;
+
+    #[test]
+    fn clamp_caps_highest_and_time_critical_at_above_normal() {
+        assert_eq!(clamped_priority(2, true), 1);
+        assert_eq!(clamped_priority(15, true), 1);
+        assert_eq!(clamped_priority(1, true), 1);
+        assert_eq!(clamped_priority(0, true), 0);
+        assert_eq!(clamped_priority(-2, true), -2);
+        assert_eq!(clamped_priority(-15, true), -15);
+        // THREAD_MODE_BACKGROUND_BEGIN / END pass as asked.
+        assert_eq!(clamped_priority(0x0001_0000, true), 0x0001_0000);
+        assert_eq!(clamped_priority(0x0002_0000, true), 0x0002_0000);
+        assert_eq!(clamped_priority(2, false), 2);
     }
 }

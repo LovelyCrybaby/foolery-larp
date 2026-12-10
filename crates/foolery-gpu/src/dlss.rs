@@ -227,6 +227,17 @@ fn taken() -> u64 {
     }
 }
 
+static FORCE_RESET: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_pending_frame_reset() -> bool {
+    FORCE_RESET.load(Relaxed)
+}
+
+/// Forces a title frame reset on the next render frame (used when FSR version changes live).
+pub(crate) fn request_frame_reset() {
+    FORCE_RESET.store(true, Relaxed);
+}
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
@@ -235,7 +246,7 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || FORCE_RESET.swap(false, Relaxed)) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.

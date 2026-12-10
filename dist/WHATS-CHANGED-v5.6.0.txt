@@ -1,0 +1,142 @@
+Thanos Larp v5.6 (ThanosLarp5.6) - What's changed
+===================================================
+Everything from the three release candidates (RC1, RC2, RC3) plus the audio fix
+and a launcher Font Spacing option.
+Built with MinGW.
+
+Cache: coming from v5.5.9 the first launch recompiles all shaders (keep your cache
+folder; it is invalidated automatically). Coming from RC2 or RC3, nothing recompiles.
+
+NEW IN 5.6 (since RC3): AUDIO FIX
+- Crackling, pops and dropouts in RC1-RC3 are fixed: the game's thread priorities
+  are no longer clamped by default (THANOS_TITLE_PRIO_CLAMP=1 in Extra brings the
+  old behaviour back).
+
+LAUNCHER: FONT SPACING
+- New option under 05 // Controls, Mods & Utilities: Font Spacing (launcher text)
+  Normal / Relaxed / Wide - more space between the letters and lines of the
+  launcher's labels. Launcher only.
+
+==============================================================================
+FROM RC3
+
+Cache: coming from RC2, keep it - nothing recompiles. Coming from v5.5.9 the first
+launch recompiles all shaders.
+
+NEW IN RC3: FSR 4 FRAME GENERATION GHOSTING FIX (on by default, untested)
+- With FSR 4 frame generation the trail behind your car and its shadow is now
+  corrected: the generated frame takes the real frame's colour around vehicles,
+  the road they uncover and the car's shadow (before, the fix was FSR 3.1 only).
+- THANOS_FG4_CAR_FIX=0 turns it off; THANOS_FG4_CAR_STRENGTH=0..1 (default 0.85)
+  sets how strong it is. Lower it if the car looks to stutter, raise it for less trail.
+- Test: FSR 4 + FG on, drive fast past road markings. The log should say
+  "FSR 4 frame generation car fix: first generated frame corrected". If it says
+  "left out", send the log.
+
+------------------------------------------------------------------------------
+FROM RC2 (still included)
+Contains everything in v5.6.0 (RC1) plus the larp 1.3.0 RC2 fixes below.
+
+Cache: coming from v5.5.9 the first launch recompiles all shaders. Keep your cache
+folder; it is invalidated automatically.
+
+WEATHER (new, on by default)
+- Dynamic weather fix (sov87, as in GimzzyLarp): weather left stuck by missions and
+  scripts is released (15 s after a mission, 30 s after a save, 2 min in free roam),
+  stale weather holds are cleared, the game's weather clock and day-0 bugs are fixed,
+  and the season follows the story. Works the same on AMD, NVIDIA and Intel.
+  F10 > Weather fix, or THANOS_WEATHER_FIX=0, turns it off. If it cannot be placed,
+  THANOS_WEATHER_VERIFIED=1 still gives the older fix.
+
+ULTIMATE EDITION (new, on by default)
+- The game now gets the Ultimate upgrade and add-on pack content, so saves made with
+  those items load right (makeup, ammo, autosave). Launcher > First-Person row area:
+  "Ultimate Edition" On/Off. Off = standard edition (THANOS_OWNED_ADDONS=0).
+- If the map, menus, cutscenes or vehicles hang, set it to Off and report it.
+
+CRASH / STABILITY FIXES
+- Start-up crash at 4K with everything on ultra (memory alias pool 2 GB -> 4 GB).
+- AMD RX 7600 XT .. RX 9070 XT: three shaders that make the driver lose the device are
+  skipped (THANOS_AMD_LEAVE_OUT=off draws them again).
+- Shader translator refuses an invalid register write instead of making a bad shader.
+- Loader no longer trusts a stale "page readable" answer (rare access violation).
+- DirectStorage cache: a failed file open no longer leaves reads waiting forever.
+- Freed descriptors are cleared (stale texture/garbage on screen).
+- XMA audio: no click between voices on loud sounds.
+
+PERFORMANCE
+- Fence wait: the game's busy-wait on the GPU sleeps instead of burning a CPU core
+  (on; THANOS_OPT_FENCE_WAIT=0 turns it off).
+- Ray tracing structure cache (launcher on): reloaded RT geometry reuses what was
+  already built - fewer hitches when re-entering areas.
+- DirectStorage prefetch now records what the game reads and preloads it into the
+  Windows file cache on the next run (32 GB+ RAM, stops below 4 GB free).
+- Streaming budget auto-grow is steadier (grows only, 256 MB steps).
+- Real-time DirectStorage reads get their own priority class.
+- Mesh draws: one less COM call per draw.
+
+CHANGED
+- Frame reset after a load now fires when the load really ends (TAA toggled briefly).
+- THANOS_ANISOTROPY also raises the shaders' fixed samplers (sharper ground textures;
+  those pipelines are compiled once more).
+
+DIAGNOSTICS
+- play.log starts with build, OS, CPU, GPU/driver and memory; memory lines show
+  system commit; a once-a-minute line warns when GPU waits grow; crashes log more.
+- Blank THANOS_* values in the Extra field count as unset.
+
+OPT-IN (off, new upstream): THANOS_ASYNC_COMPUTE=1, THANOS_RECORD_ORDER=1.
+NOT INCLUDED: RC2's shader optimiser changes and WEATHER=chapters (the weather
+fix already does this).
+
+INSTALL
+- UPDATE zip: extract into your Thanos Larp folder (v5.5.9 or v5.6.0) and overwrite.
+  Settings, bindings and cache are kept.
+- FULL zip: new folder. Copy cache\, kerosene\ and your DLSS/FSR files from the old
+  install.
+- If it misbehaves where v5.5.9 did not, report it with play.log.
+
+Details: CHANGELOG.md.
+
+==============================================================================
+FROM RC1
+
+Cache: FULL - the first launch recompiles all shaders (keep your cache folder; it is
+invalidated automatically).
+
+NEW
+- Native ultrawide: 5120x1440, 3840x1600, 3440x1440, 3840x1200, 3840x1080, 2560x1080
+  render at their real size (HUD stays 16:9, centred). Launcher adds 24:10, 16:5, 32:9.
+- Saves are flushed to disk before the game exits, is closed/terminated or the GPU fails,
+  so the last save is never lost.
+- Stutter log: frames of 40 ms or more are logged with their cause.
+- F10 > Picture > Weather fix (off by default).
+- Game files pre-loaded into the Windows file cache (PCs with 32 GB+ RAM; first run records).
+- Streaming pool starts at 3.6 GB and grows only when needed (cards with 10 GB+).
+- Frame reset 5 s after a load (fixes shadow/light flicker after loading).
+- Ray tracing structures built for faster tracing.
+
+FIXED
+- Far-shadow flicker on AMD.
+- Square blocks in car-paint/glass reflections on wave32 cards (+4 more shaders).
+- Tile mapping race with copies (geometry flicker).
+- XeSS frame generation + Anti-Lag 2 no longer both pace frames when XeSS FG is
+  switched off in F10.
+
+PERFORMANCE / STABILITY (launcher defaults)
+- Windows priority boost kept on. (RC1 also capped game threads at "above normal";
+  off since 5.6 - it broke audio.)
+- Shorter waits (50 us spin), cached texture/descriptor lookups, used pipelines kept.
+- Compiling pipelines skipped for at most 1.5 s instead of stalling.
+- Exact mesh-shader counts on all GPUs; alias memory sharing on cards with 16 GB or less.
+
+INSTALL
+- UPDATE zip: extract into your Thanos Larp folder and overwrite (settings, bindings
+  and cache are kept).
+- FULL zip: new folder. Copy cache\, kerosene\ and your DLSS/FSR files over from the
+  old install; they are not included.
+- This exe was built with the MinGW toolchain, not MSVC. If it misbehaves where v5.5.9
+  did not, report it with the log.
+
+All switches can be overridden with THANOS_<NAME>=value in the launcher's Extra field.
+Details: CHANGELOG.md.

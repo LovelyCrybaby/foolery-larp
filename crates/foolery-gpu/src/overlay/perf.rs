@@ -101,6 +101,7 @@ mod sampler {
     const PRESENT_SAMPLES: usize = 5;
 
     /// What the panel is made from, kept while it shows.
+    #[derive(Clone)]
     pub(super) struct Sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
         toggles: u32,
@@ -117,6 +118,35 @@ mod sampler {
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
+    static PENDING_PANEL: Mutex<Option<Sampler>> = Mutex::new(None);
+    static PANEL_WAKE: std::sync::Condvar = std::sync::Condvar::new();
+
+    fn start_panel_worker() {
+        static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| {
+            let _ = std::thread::Builder::new().name("jaxe-perf-panel".into()).spawn(|| {
+                loop {
+                    let snap = {
+                        let mut pending = PENDING_PANEL.lock().unwrap_or_else(|e| e.into_inner());
+                        while pending.is_none() {
+                            pending = PANEL_WAKE.wait(pending).unwrap_or_else(|e| e.into_inner());
+                        }
+                        pending.take()
+                    };
+                    let Some(snap) = snap else {
+                        continue;
+                    };
+                    if TOGGLES.load(Ordering::Acquire) != snap.toggles {
+                        continue;
+                    }
+                    let panel = snap.panel();
+                    if TOGGLES.load(Ordering::Acquire) == snap.toggles {
+                        super::super::show_in_corner(panel);
+                    }
+                }
+            });
+        });
+    }
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
@@ -167,7 +197,11 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        let snap = s.clone();
+        drop(held);
+        start_panel_worker();
+        *PENDING_PANEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
+        PANEL_WAKE.notify_one();
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -333,6 +367,59 @@ mod sampler {
 
     /// The card's memory by the layer's pools (`03 // MEMORY ALLOCATION`):
     /// chunky segmented capsule bar at top + crisp pool rows underneath.
+    fn upscale_quality_name(upscaler: u32, render_w: u32, output_w: u32, xess_mode: Option<&str>) -> String {
+        if upscaler == crate::dlss::XESS
+            && let Some(mode) = xess_mode
+        {
+            return match mode.trim().to_ascii_lowercase().as_str() {
+                "ultra quality plus" => "Ultra Quality+".to_owned(),
+                "ultra quality" => "Ultra Quality".to_owned(),
+                "quality" => "Quality".to_owned(),
+                "balanced" => "Balanced".to_owned(),
+                "performance" => "Performance".to_owned(),
+                "ultra performance" => "Ultra Perf".to_owned(),
+                "aa" | "native" => "Native AA".to_owned(),
+                _ => mode.to_owned(),
+            };
+        }
+        if render_w == 0 || output_w == 0 {
+            return if upscaler == crate::dlss::OWN {
+                "Native".to_owned()
+            } else {
+                "-".to_owned()
+            };
+        }
+        let ratio = render_w as f32 / output_w as f32;
+        if ratio >= 0.98 {
+            if upscaler == crate::dlss::DLSS { "DLAA".to_owned() } else { "Native".to_owned() }
+        } else if ratio >= 0.72 {
+            "Ultra Quality".to_owned()
+        } else if ratio >= 0.63 {
+            "Quality".to_owned()
+        } else if ratio >= 0.54 {
+            "Balanced".to_owned()
+        } else if ratio >= 0.44 {
+            "Performance".to_owned()
+        } else {
+            "Ultra Perf".to_owned()
+        }
+    }
+
+    fn format_resolution(sizes: [u32; 4], fallback_out: Option<(u32, u32)>) -> String {
+        let [rw, rh, ow, oh] = sizes;
+        if rw > 0 && rh > 0 && ow > 0 && oh > 0 {
+            if rw == ow && rh == oh {
+                format!("{ow}x{oh}")
+            } else {
+                format!("{rw}x{rh} -> {ow}x{oh}")
+            }
+        } else if let Some((w, h)) = fallback_out.filter(|&(w, h)| w > 0 && h > 0) {
+            format!("{w}x{h}")
+        } else {
+            "-".to_owned()
+        }
+    }
+
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
         let a = crate::hostmem::now();
         let mut parts: Vec<(&str, u64, [u8; 3])> =
@@ -583,7 +670,8 @@ mod sampler {
             };
             rows.push(line("RT", rt_line.0, rt_line.1));
             let major = |v: &str| v.trim().split('.').next().unwrap_or("?").to_owned();
-            let up = match (crate::dlss::upscaler(), crate::fsr::version()) {
+            let upscaler_id = crate::dlss::upscaler();
+            let up = match (upscaler_id, crate::fsr::version()) {
                 (crate::dlss::DLSS, _) => ("DLSS".to_owned(), Tone::Rgb(WT_CYAN)),
                 (crate::dlss::XESS, _) => (format!("XESS {}", crate::xess::version().unwrap_or_default()), Tone::Rgb(WT_CYAN)),
                 (crate::dlss::FSR, Some(v)) => (format!("FSR {} ({v})", major(&v)), Tone::Rgb(WT_CYAN)),
@@ -591,6 +679,16 @@ mod sampler {
                 _ => ("GAME OWN".to_owned(), Tone::Dim),
             };
             rows.push(line("UPSCALER", up.0, up.1));
+            let up_sizes = crate::dlss::sizes();
+            let quality = upscale_quality_name(upscaler_id, up_sizes[0], up_sizes[2], crate::xess::mode());
+            let quality_tone = if quality == "-" { Tone::Dim } else { Tone::Rgb(WT_CYAN) };
+            rows.push(line("QUALITY", quality, quality_tone));
+            let res_text = format_resolution(
+                up_sizes,
+                super::super::output_size()
+                    .or_else(|| crate::host::shown_client_size().map(|[w, h]| (w, h))),
+            );
+            rows.push(line("RESOLUTION", res_text, Tone::Rgb(WT_WHITE)));
             let fg = match crate::dlssfg::running() {
                 _ if crate::xefg::status().is_some() => {
                     let (v, shown) = crate::xefg::status().unwrap_or_default();
@@ -630,6 +728,34 @@ mod sampler {
             rows.push(Row { band: Band::CardEnd, spans: Vec::new() });
 
             Panel { columns: COLUMNS, rows, sidebar: None }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{format_resolution, upscale_quality_name};
+
+        #[test]
+        fn quality_and_resolution_format_correctly() {
+            assert_eq!(upscale_quality_name(crate::dlss::FSR, 1280, 1920, None), "Quality");
+            assert_eq!(upscale_quality_name(crate::dlss::FSR, 1136, 1920, None), "Balanced");
+            assert_eq!(upscale_quality_name(crate::dlss::FSR, 960, 1920, None), "Performance");
+            assert_eq!(upscale_quality_name(crate::dlss::FSR, 640, 1920, None), "Ultra Perf");
+            assert_eq!(upscale_quality_name(crate::dlss::DLSS, 1920, 1920, None), "DLAA");
+            assert_eq!(upscale_quality_name(crate::dlss::FSR, 1920, 1920, None), "Native");
+            assert_eq!(upscale_quality_name(crate::dlss::XESS, 0, 0, Some("quality")), "Quality");
+            assert_eq!(
+                format_resolution([1280, 720, 1920, 1080], None),
+                "1280x720 -> 1920x1080"
+            );
+            assert_eq!(
+                format_resolution([1920, 1080, 1920, 1080], None),
+                "1920x1080"
+            );
+            assert_eq!(
+                format_resolution([0; 4], Some((1920, 1080))),
+                "1920x1080"
+            );
         }
     }
 }

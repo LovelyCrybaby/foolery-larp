@@ -1281,7 +1281,7 @@ static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Entries [`ENDED`] keeps: after more releases than this between two asks,
 /// the asker is told that it does not have them all.
-const ENDED_LOG: usize = 1 << 14;
+const ENDED_LOG: usize = 1 << 16;
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1289,26 +1289,49 @@ pub(crate) fn ended_count() -> u64 {
     ENDED_COUNT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Sweeps every shader-visible view heap and clears static slots whose
+/// Incrementally sweeps shader-visible view heaps and clears static slots whose
 /// view-table entry has been forgotten (`forget`), retiring their pinned
-/// `ID3D12Resource` COM references when idle.
+/// `ID3D12Resource` COM references in bounded slices to avoid frame hitches.
 pub(crate) fn sweep_stale_kept() -> usize {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    const SWEEP_BATCH: u32 = 32_768;
+    const SWEEP_MIN_ENDED: u64 = 512;
+    const SWEEP_MAX_WAIT: Duration = Duration::from_secs(5);
     static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
+    static PASS_TARGET: AtomicU64 = AtomicU64::new(0);
+    static LAST_PASS_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    static GENERATIONS_SCRATCH: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
     let ended = ENDED_COUNT.load(Ordering::Acquire);
-    if ended == LAST_ENDED.load(Ordering::Relaxed) {
-        return 0;
+    let last_done = LAST_ENDED.load(Ordering::Relaxed);
+    let in_progress = PASS_TARGET.load(Ordering::Relaxed) > last_done;
+    if !in_progress {
+        if ended <= last_done {
+            return 0;
+        }
+        let waited_long_enough = LAST_PASS_AT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none_or(|t| t.elapsed() >= SWEEP_MAX_WAIT);
+        if ended - last_done < SWEEP_MIN_ENDED && !waited_long_enough {
+            return 0;
+        }
+        PASS_TARGET.store(ended, Ordering::Relaxed);
     }
-    LAST_ENDED.store(ended, Ordering::Relaxed);
 
-    let generations: Vec<u32> = {
+    let mut generations = GENERATIONS_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    {
         let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
-        views.list.iter().map(|(_, g)| *g).collect()
-    };
+        generations.clear();
+        generations.extend(views.list.iter().map(|(_, g)| *g));
+    }
 
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut cleared = 0usize;
+    let mut all_wrapped = true;
     for &(start, _, at) in heaps.iter() {
         let heap = unsafe { &*(at as *const Heap) };
         if heap.samplers() {
@@ -1320,7 +1343,13 @@ pub(crate) fn sweep_stale_kept() -> usize {
         let Some(step) = increment(heap.desc.kind) else {
             continue;
         };
-        cleared += host.sweep_stale_kept(start, u64::from(step), &generations);
+        let (heap_cleared, wrapped) = host.sweep_stale_kept(start, u64::from(step), &generations, SWEEP_BATCH);
+        cleared += heap_cleared;
+        all_wrapped &= wrapped;
+    }
+    if all_wrapped {
+        LAST_ENDED.store(PASS_TARGET.load(Ordering::Relaxed), Ordering::Relaxed);
+        *LAST_PASS_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
     if cleared > 0 {
         tracing::debug!(cleared, "descriptor sweep: unpinned stale static kept slots");

@@ -132,6 +132,12 @@ pub(crate) struct Shadow {
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
     readback: Option<Arc<crate::copyback::readbacks::Readback>>,
+    /// Placed in a recycled `copyslab` range and not yet initialized with a
+    /// D3D12 aliasing barrier + zero tail clear before first GPU copy/use.
+    reused_slab: std::sync::atomic::AtomicBool,
+    /// Last frame (`crate::frame::current`) when this unwatched copy queued a
+    /// full-span refresh in `draw::State::heap_buffers` (lock-free dedup).
+    whole_frame: AtomicU64,
     /// What the copy holds of final ranges (streamed chunks, the
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
@@ -1618,8 +1624,11 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// - nothing asked for it for `IDLE_MS` and `IDLE_FRAMES` frames.
 ///
 /// The next read of that memory makes a new copy and copies the window
-/// again. Called before a submission starts, by the thread that submits.
+/// again. Called before a submission starts, by the thread that submits,
+/// and by the memory sweeper while that thread puts its sweep off
+/// (`crate::host`): the look and the removal are one hold of [`LOOSE`].
 pub(crate) fn let_go_idle() {
+    crate::copyslab::trim();
     const IDLE_FRAMES: u64 = 4;
     if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         return;
@@ -1628,7 +1637,7 @@ pub(crate) fn let_go_idle() {
     // callers never wait behind kernel or budget queries.
     let avail_phys = crate::host::available_physical_ram();
     let opt_trim = crate::perf_flags::opt_commit_trim();
-    let high_ram = crate::perf_flags::opt_high_ram_perf();
+    let high_ram = crate::host::effective_high_ram(avail_phys);
     let commit_headroom = if opt_trim {
         crate::host::available_commit_headroom()
     } else {
@@ -1678,13 +1687,132 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
+    let mut batch = Vec::new();
+    let mut batch_bytes = 0usize;
+    const REAPER_BATCH_CAP: usize = 16 * 1024 * 1024;
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded jaxe-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
+        let len = shadow.len as usize;
+        if !batch.is_empty() && batch_bytes.saturating_add(len) > REAPER_BATCH_CAP {
+            // Hand off release-only Shadow drops in bounded batches so large
+            // evictions do not saturate `jaxe-reaper`'s channel slots.
+            crate::host::retire_release(batch_bytes, std::mem::take(&mut batch));
+            batch_bytes = 0;
+        }
+        batch_bytes = batch_bytes.saturating_add(len);
+        batch.push(shadow);
     }
+    if !batch.is_empty() {
+        crate::host::retire_release(batch_bytes, batch);
+    }
+}
+
+fn orphans_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("FOOLERY_MEMORY_ORPHANS")
+            .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
+/// Reclaims mirrored buffer shadows (`BUFFERS`) that have gone idle and have
+/// no remaining descriptor, command-list, or strong-ref holders, keeping the
+/// entry itself registered so later lookups recreate cleanly on demand.
+///
+/// Uses a read-first candidate scan to avoid taking the `BUFFERS` write lock
+/// when nothing is eligible.
+pub(crate) fn reclaim_idle_buffers() {
+    if !orphans_enabled() {
+        return;
+    }
+    const IDLE_FRAMES: u64 = 300;
+    const MIB: u64 = 1024 * 1024;
+    let avail_phys = crate::host::available_physical_ram();
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let ram_critical = avail_phys.is_some_and(|p| p < 768 * MIB);
+    // Only take `BUFFERS` write locks (which bump `OPENED` and invalidate thread-local
+    // `KEPT_ANSWERS`) when VRAM or physical RAM actually hits tight pressure.
+    if !vram_tight && !ram_critical {
+        return;
+    }
+    let limit_ms = if ram_critical { 4_000 } else { 8_000 };
+    let candidates: Vec<((u64, usize), u64)> = {
+        let map = buffers();
+        if map.is_empty() {
+            return;
+        }
+        map.iter()
+            .filter_map(|(&key, entry)| {
+                let s = entry.shadow.as_ref()?;
+                if s.owned
+                    || s.taken
+                    || s.pieces
+                    || s.fed
+                    || s.uploaded.is_some()
+                    || s.readback.is_some()
+                    || Arc::strong_count(s) != 1
+                    || !crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                    || crate::host::references(&s.buffer) != 1
+                {
+                    return None;
+                }
+                Some((key, s.id()))
+            })
+            .take(128)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let gone: Vec<Arc<Shadow>> = {
+        let mut map = buffers_mut();
+        let mut out = Vec::with_capacity(candidates.len());
+        for (key, expected_id) in candidates {
+            if let Some(entry) = map.get_mut(&key)
+                && let Some(s) = entry.shadow.as_ref()
+                && s.id() == expected_id
+                && Arc::strong_count(s) == 1
+                && crate::host::references(&s.buffer) == 1
+                && let Some(shadow) = entry.shadow.take()
+            {
+                crate::descriptor::stage::changed(key.0, entry.end);
+                out.push(shadow);
+            }
+        }
+        out
+    };
+    if !gone.is_empty() {
+        let bytes: usize = gone.iter().map(|s| s.len as usize).sum();
+        crate::host::retire_release(bytes, gone);
+    }
+}
+
+/// For the release build's memory line (`crate::host`, every report): the
+/// copies of windows of title memory outside buffers alive and their bytes,
+/// and the buffers with a host copy and their bytes. `None` while the
+/// submitting thread holds either map (looked at with `try_lock`, never
+/// waited for).
+pub(crate) fn host_copy_summary() -> Option<[u64; 4]> {
+    let (windows, window_bytes) = {
+        let loose = LOOSE.try_lock().ok()?;
+        // Each copy once: a window may stand under several keys.
+        let mut seen = std::collections::HashSet::with_capacity(loose.len());
+        let mut bytes = 0u64;
+        for s in loose.values() {
+            if seen.insert(Arc::as_ptr(s) as usize) {
+                bytes = bytes.saturating_add(s.len);
+            }
+        }
+        (seen.len() as u64, bytes)
+    };
+    let (copies, copy_bytes) = {
+        let map = BUFFERS.try_read().ok()?;
+        map.values()
+            .filter_map(|e| e.shadow.as_ref())
+            .fold((0u64, 0u64), |(n, b), s| (n + 1, b.saturating_add(s.len)))
+    };
+    Some([windows, window_bytes, copies, copy_bytes])
 }
 
 /// For the memory line: host copies alive and their bytes, of them the
@@ -1757,6 +1885,18 @@ impl Shadow {
     /// every refresh then copies its whole range.
     pub(crate) fn unwatched(&self) -> bool {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
+    }
+
+    /// Lock-free per-frame deduplication for full-span refreshes of unwatched copies.
+    /// Returns `true` if `frame` was newly claimed (first refresh in this frame).
+    #[inline]
+    pub(crate) fn claim_whole_frame(&self, frame: u64) -> bool {
+        let last = self.whole_frame.load(Ordering::Relaxed);
+        if last == frame {
+            return false;
+        }
+        self.whole_frame.store(frame, Ordering::Relaxed);
+        true
     }
 
     /// The copy's own number (see the field).
@@ -1940,6 +2080,8 @@ impl Shadow {
             lines: None,
             uploaded: None,
             readback: None,
+            reused_slab: std::sync::atomic::AtomicBool::new(false),
+            whole_frame: AtomicU64::new(u64::MAX),
             held: Default::default(),
         }
     }
@@ -2180,6 +2322,14 @@ impl Shadow {
         self.uploaded.as_ref()
     }
 
+    pub(crate) fn reused_slab_peek(&self) -> bool {
+        self.reused_slab.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn take_reused_slab(&self) -> bool {
+        self.reused_slab.swap(false, Ordering::AcqRel)
+    }
+
     /// The copy of the buffer object `object` (`crate::bufobj`): as
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed when `committed` (or placed
@@ -2188,8 +2338,8 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>, committed: bool) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = if committed {
-            host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?
+        let (buffer, reused_slab) = if committed {
+            (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, false)
         } else {
             host()?.uav_buffer_copy(size)?
         };
@@ -2199,6 +2349,7 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        *shadow.reused_slab.get_mut() = reused_slab;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4171,13 +4322,19 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
-/// The title released it; lists that still hold its copy keep it alive.
+/// The title released it; retires any kept shadow safely outside the write lock.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        crate::descriptor::stage::changed(start, entry.end);
+    let gone = {
+        let mut map = buffers_mut();
+        // Another buffer or a window answers for its range from now on (told
+        // under the lock).
+        map.remove(&(start, resource)).and_then(|entry| {
+            crate::descriptor::stage::changed(start, entry.end);
+            entry.shadow
+        })
+    };
+    if let Some(shadow) = gone {
+        crate::host::retire_release(shadow.len as usize, shadow);
     }
 }
 

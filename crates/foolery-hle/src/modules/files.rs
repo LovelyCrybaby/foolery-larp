@@ -253,6 +253,48 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+const FILE_GENERIC_READ: u32 = 0x8000_0000;
+const FILE_FLAG_NO_BUFFERING_BIT: u32 = 0x2000_0000;
+const BUFFERED_RAM_THRESHOLD_BYTES: u64 = 28 * 1024 * 1024 * 1024;
+
+fn total_physical_ram_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut stat = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `dwLength` initialized to `size_of::<MEMORYSTATUSEX>()`.
+    (unsafe { GlobalMemoryStatusEx(&mut stat) } != 0).then_some(stat.ullTotalPhys)
+}
+
+fn buffered_reads_for(total_ram_bytes: Option<u64>, env: Option<&str>) -> bool {
+    match env.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "yes") => true,
+        Some("0" | "off" | "false" | "no") => false,
+        _ => total_ram_bytes.is_some_and(|b| b >= BUFFERED_RAM_THRESHOLD_BYTES),
+    }
+}
+
+fn buffered_reads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = buffered_reads_for(
+            total_physical_ram_bytes(),
+            std::env::var("FOOLERY_FILES_BUFFERED").ok().as_deref(),
+        );
+        tracing::debug!(on, "files: Windows standby read cache (FOOLERY_FILES_BUFFERED)");
+        on
+    })
+}
+
+fn adjust_read_flags(access: u32, flags: u32, buffered: bool) -> u32 {
+    if buffered && access == FILE_GENERIC_READ && (flags & FILE_FLAG_NO_BUFFERING_BIT) != 0 {
+        flags & !FILE_FLAG_NO_BUFFERING_BIT
+    } else {
+        flags
+    }
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -263,6 +305,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
+    let flags = adjust_read_flags(access, flags, buffered_reads_enabled());
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -283,6 +326,7 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    let flags = adjust_read_flags(access, flags, buffered_reads_enabled());
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -793,5 +837,30 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BUFFERED_RAM_THRESHOLD_BYTES, FILE_FLAG_NO_BUFFERING_BIT, FILE_GENERIC_READ, adjust_read_flags,
+        buffered_reads_for,
+    };
+
+    #[test]
+    fn buffered_reads_auto_gate_by_ram_and_respect_overrides() {
+        assert!(!buffered_reads_for(Some(16 * 1024 * 1024 * 1024), None));
+        assert!(buffered_reads_for(Some(BUFFERED_RAM_THRESHOLD_BYTES), None));
+        assert!(buffered_reads_for(Some(32 * 1024 * 1024 * 1024), None));
+        assert!(buffered_reads_for(Some(16 * 1024 * 1024 * 1024), Some("1")));
+        assert!(!buffered_reads_for(Some(64 * 1024 * 1024 * 1024), Some("0")));
+        assert_eq!(
+            adjust_read_flags(FILE_GENERIC_READ, FILE_FLAG_NO_BUFFERING_BIT | 0x0800_0000, true),
+            0x0800_0000
+        );
+        assert_eq!(
+            adjust_read_flags(0x4000_0000, FILE_FLAG_NO_BUFFERING_BIT, true),
+            FILE_FLAG_NO_BUFFERING_BIT
+        );
     }
 }

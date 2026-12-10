@@ -350,6 +350,36 @@ pub(crate) struct Scratch {
     format: DXGI_FORMAT,
 }
 
+// SAFETY: `ID3D12Resource` and `ID3D12DescriptorHeap` are free-threaded COM objects.
+unsafe impl Send for Scratch {}
+
+/// Global pool of idle `Scratch` textures returned when `HostList::clear()` runs
+/// (after the GPU finishes executing that list). Bounds `Pool::Sharpen` VRAM to
+/// only the concurrent in-flight composite lists (~1-4 textures) instead of
+/// leaking one committed render-target copy per `HostList` (up to ~7 GB).
+static SCRATCH_POOL: Mutex<Vec<Scratch>> = Mutex::new(Vec::new());
+const MAX_POOLED_SCRATCH: usize = 8;
+
+/// Returns an idle `Scratch` from a finished/cleared `HostList` to the pool.
+pub(crate) fn give_back(scratch: Scratch) {
+    let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < MAX_POOLED_SCRATCH {
+        pool.push(scratch);
+    }
+}
+
+fn take_pooled(
+    width: u64,
+    height: u32,
+    texture_format: DXGI_FORMAT,
+    format: DXGI_FORMAT,
+) -> Option<Scratch> {
+    let mut pool = SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    // Evict stale-resolution/format entries so resolution switches don't retain old textures.
+    pool.retain(|s| (s.width, s.height, s.texture_format, s.format) == (width, height, texture_format, format));
+    pool.pop()
+}
+
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Pass {}
 // SAFETY: as above.
@@ -653,7 +683,8 @@ pub(crate) fn record(
             (s.width, s.height, s.texture_format, s.format)
                 != (desc.Width, desc.Height, desc.Format, format)
         }) {
-            *slot = Scratch::make(&host.device, &desc, format);
+            *slot = take_pooled(desc.Width, desc.Height, desc.Format, format)
+                .or_else(|| Scratch::make(&host.device, &desc, format));
         }
         let Some(scratch) = slot.clone() else {
             return false;

@@ -78,6 +78,16 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Shorter idle window only when card VRAM exceeds its target.
+const IDLE_TIGHT_US: u64 = 1_000_000;
+
+fn idle_window_us() -> u64 {
+    if crate::cardmem::figures().is_some_and(|f| f.used > f.target()) {
+        IDLE_TIGHT_US
+    } else {
+        IDLE_US
+    }
+}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -462,8 +472,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_us = idle_window_us();
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at + idle_us > now {
                 break;
             }
             idle.pop_front();
@@ -500,6 +511,17 @@ pub(crate) fn send(host: &crate::host::Host) {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
     }
     if !maps.is_empty() {
+        // The copy queue writes other chunks of the pieces' buffers while the graphics queue
+        // maps theirs. D3D12's debug layer calls a mapping of a resource while another queue
+        // has writes to it in the air a race (message 1047; seen 41 times before a page fault
+        // on an RX 9070 XT): new geometry mappings go behind the copies sent so far, as
+        // unmappings already do (`Host::tiles_send`, which waited above when there were any).
+        // The copy queue only waits for mappings signalled before this, so neither queue
+        // waits for the other. `FOOLERY_TILES_AFTER_COPIES=0` leaves it out.
+        // Ported from larp 1.3.0 (larp-amd 4.6.1).
+        if geometry && unmaps.is_empty() && tiles_after_copies() {
+            host.tiles_behind_copies();
+        }
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
     if geometry {
@@ -509,6 +531,13 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+/// Whether new mappings of the pieces' buffers go behind the copy queue's writes ([`send`]): on
+/// unless `FOOLERY_TILES_AFTER_COPIES=0`.
+fn tiles_after_copies() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FOOLERY_TILES_AFTER_COPIES").map_or(true, |v| v.trim() != "0"))
 }
 
 fn coalesce_runs(runs: &mut Vec<(u32, u32, u32)>, has_heap: bool) {

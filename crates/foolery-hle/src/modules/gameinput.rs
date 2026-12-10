@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -35,6 +35,108 @@ mod stats;
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
     playstation::present()
+}
+
+/// Hardware controller family for prompt auto-switching.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PadKind {
+    Xbox,
+    PlayStation,
+}
+
+/// Active input device that on-screen prompt icons should mirror.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PromptDevice {
+    KeyboardMouse = 0,
+    PlayStation = 1,
+    Xbox = 2,
+}
+
+/// User prompt preference (`FOOLERY_PROMPTS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum PromptMode {
+    Auto = 0,
+    KeyCaps = 1,
+    PlayStation = 2,
+    Xbox = 3,
+}
+
+static PROMPT_PREF: AtomicU8 = AtomicU8::new(PromptMode::Auto as u8);
+static LAST_PROMPT_DEVICE: AtomicU8 = AtomicU8::new(PromptDevice::KeyboardMouse as u8);
+
+/// Returns the saved button prompt string (`"auto"`, `"keyboard"`, `"playstation"`, or `"xbox"`).
+pub fn configured_prompt_mode_str() -> &'static str {
+    mnk::current().prompts.as_str()
+}
+
+/// Configures the startup prompt preference and seeds the initial auto device.
+pub fn set_prompt_mode(mode: PromptMode, mnk_enabled: bool) {
+    PROMPT_PREF.store(mode as u8, Ordering::Relaxed);
+    let initial = match mode {
+        PromptMode::KeyCaps => PromptDevice::KeyboardMouse,
+        PromptMode::PlayStation => PromptDevice::PlayStation,
+        PromptMode::Xbox => PromptDevice::Xbox,
+        PromptMode::Auto => {
+            if playstation_pad_present() {
+                PromptDevice::PlayStation
+            } else if mnk_enabled && want_key_prompts() {
+                PromptDevice::KeyboardMouse
+            } else {
+                PromptDevice::Xbox
+            }
+        }
+    };
+    LAST_PROMPT_DEVICE.store(initial as u8, Ordering::Relaxed);
+}
+
+/// Currently active control device for button prompt icons.
+pub fn active_prompt_device() -> PromptDevice {
+    match PROMPT_PREF.load(Ordering::Relaxed) {
+        1 => PromptDevice::KeyboardMouse,
+        2 => PromptDevice::PlayStation,
+        3 => PromptDevice::Xbox,
+        _ => match LAST_PROMPT_DEVICE.load(Ordering::Relaxed) {
+            0 => PromptDevice::KeyboardMouse,
+            1 => PromptDevice::PlayStation,
+            _ => PromptDevice::Xbox,
+        },
+    }
+}
+
+/// Active redraw style for `foolery_game::prompts` (`None` = native Xbox glyphs).
+pub fn active_prompt_style() -> Option<foolery_game::prompts::Style> {
+    match active_prompt_device() {
+        PromptDevice::KeyboardMouse => Some(foolery_game::prompts::Style::KeyCaps),
+        PromptDevice::PlayStation => Some(foolery_game::prompts::Style::PlayStation),
+        PromptDevice::Xbox => None,
+    }
+}
+
+/// Whether keyboard & mouse key-cap prompts are currently active.
+pub fn key_prompts_active() -> bool {
+    active_prompt_device() == PromptDevice::KeyboardMouse
+}
+
+fn update_prompt_device_with(
+    last: &AtomicU8,
+    pad_kind: Option<PadKind>,
+    mnk_active: bool,
+    mnk_activity: bool,
+) {
+    let next = match pad_kind {
+        Some(PadKind::PlayStation) => Some(PromptDevice::PlayStation),
+        Some(PadKind::Xbox) => Some(PromptDevice::Xbox),
+        None if mnk_active && mnk_activity => Some(PromptDevice::KeyboardMouse),
+        None => None,
+    };
+    if let Some(device) = next {
+        let prev = last.swap(device as u8, Ordering::Relaxed);
+        if prev != device as u8 && PROMPT_PREF.load(Ordering::Relaxed) == PromptMode::Auto as u8 {
+            tracing::info!(?device, "prompts: switched active control scheme");
+        }
+    }
 }
 
 /// Installs the DualSense adaptive-trigger hook when `FOOLERY_DS_TRIGGERS=1` is set.
@@ -99,7 +201,81 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+/// Default input polling period: 1000 Hz (1 ms) via high-resolution timer,
+/// cutting controller, key, and mouse-button capture latency vs 125 Hz (`8 ms`).
+const DEFAULT_POLL_US: u64 = 1_000;
+const MIN_POLL_US: u64 = 250;
+const MAX_POLL_US: u64 = 16_000;
+const RUMBLE_POLL: Duration = Duration::from_millis(8);
+
+fn poll_interval_us(env: Option<&str>) -> u64 {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(DEFAULT_POLL_US, |us| us.clamp(MIN_POLL_US, MAX_POLL_US))
+}
+
+fn input_poll_interval() -> Duration {
+    static POLL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *POLL.get_or_init(|| {
+        let env = std::env::var("FOOLERY_INPUT_POLL_US").ok();
+        Duration::from_micros(poll_interval_us(env.as_deref()))
+    })
+}
+
+struct HighResPollTimer(windows_sys::Win32::Foundation::HANDLE);
+impl Drop for HighResPollTimer {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: valid waitable timer handle created in `precise_poll_sleep`.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn precise_poll_sleep(duration: Duration) {
+    use windows_sys::Win32::System::Threading::{
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+        TIMER_ALL_ACCESS, WaitForSingleObject,
+    };
+    std::thread_local! {
+        static TIMER: HighResPollTimer = HighResPollTimer(unsafe {
+            CreateWaitableTimerExW(
+                std::ptr::null(),
+                std::ptr::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS,
+            )
+        });
+    }
+    let ticks = -((duration.as_nanos() / 100).max(1).min(i64::MAX as u128) as i64);
+    let waited = TIMER.with(|t| {
+        if t.0.is_null() {
+            return false;
+        }
+        // SAFETY: thread-local high-resolution timer; relative due time in 100 ns intervals.
+        unsafe {
+            if SetWaitableTimer(t.0, &ticks, 0, None, std::ptr::null(), 0) == 0 {
+                return false;
+            }
+            WaitForSingleObject(t.0, INFINITE);
+            true
+        }
+    });
+    if !waited {
+        std::thread::sleep(duration);
+    }
+}
+
+fn elevate_poll_thread() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    // SAFETY: elevates only the lightweight input capture thread above background work.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -344,6 +520,10 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// The hardware family (`PlayStation` vs `Xbox`) connected in each host slot.
+    fn pad_kinds(&self) -> [Option<PadKind>; PADS] {
+        [None; PADS]
+    }
     /// What sets a pad's motor speeds on the host (slot; low frequency,
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
@@ -795,15 +975,17 @@ impl Hub {
         std::thread::spawn(move || {
             foolery_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            elevate_poll_thread();
+            let interval = input_poll_interval();
             loop {
-                std::thread::sleep(POLL);
+                precise_poll_sleep(interval);
                 hub.poll();
             }
         });
         std::thread::spawn(move || {
             foolery_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(RUMBLE_POLL);
                 hub.rumble();
             }
         });
@@ -828,11 +1010,12 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
-        let (pads, keys) = {
+        let ((pads, pad_kinds), keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let pad_kinds = source.pad_kinds();
             // `FOOLERY_TRAINER=1`: publish host pad buttons to a mod menu's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -844,16 +1027,26 @@ impl Hub {
             let typed = Instant::now();
             let keys = source.keys();
             stats::poll_host(wait, typed.elapsed());
-            (pads, keys)
+            ((pads, pad_kinds), keys)
         };
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let (pads, keys) = held_at_menu(menu_input(pads, perf_key(keys)));
+        let active_pad_kind = (!ignore_physical_pads())
+            .then(|| {
+                pads.iter().enumerate().find_map(|(slot, p)| {
+                    p.as_ref()
+                        .filter(|p| pad_deliberate_wake(p))
+                        .and_then(|_| pad_kinds[slot])
+                })
+            })
+            .flatten();
         // Every host pad joined into the first: the title's one player gets any of them (a second pad-like device,
         // a wheel or a remapper's virtual pad no longer leaves the real one unseen).
         let pads = joined(pads);
         let mnk_active = mnk::enabled() || native_mouse::native_mouse_enabled();
         let mnk_activity = !keys.is_empty() || native_mouse::take_mouse_activity();
+        update_prompt_device_with(&LAST_PROMPT_DEVICE, active_pad_kind, mnk_active, mnk_activity);
         let pads = filter_physical_pads(pads, mnk_active, mnk_activity);
         let mut overlay = native_mouse::sample_overlay(&pads, &keys);
         if foolery_gpu::pipeline::holding_input() {
@@ -1758,6 +1951,18 @@ mod host {
             keys()
         }
 
+        fn pad_kinds(&self) -> [Option<super::PadKind>; PADS] {
+            std::array::from_fn(|slot| {
+                if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != u64::MAX {
+                    Some(super::PadKind::PlayStation)
+                } else if CONNECTED[slot].load(Ordering::Relaxed) {
+                    Some(super::PadKind::Xbox)
+                } else {
+                    None
+                }
+            })
+        }
+
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
@@ -1937,5 +2142,36 @@ mod tests {
         let out = step_pad_wake([Some(heavy_drift), None, None, None], true, &mut awake);
         assert!(!awake);
         assert_eq!(out[0], Some(PadState::default()));
+    }
+
+    #[test]
+    fn prompt_device_follows_last_active_input_scheme() {
+        let last = AtomicU8::new(PromptDevice::Xbox as u8);
+        PROMPT_PREF.store(PromptMode::Auto as u8, Ordering::Relaxed);
+
+        // Moving M&K while enabled switches from Xbox to KeyboardMouse.
+        update_prompt_device_with(&last, None, true, true);
+        assert_eq!(last.load(Ordering::Relaxed), PromptDevice::KeyboardMouse as u8);
+
+        // Deliberate PlayStation input switches immediately to PlayStation.
+        update_prompt_device_with(&last, Some(PadKind::PlayStation), true, false);
+        assert_eq!(last.load(Ordering::Relaxed), PromptDevice::PlayStation as u8);
+
+        // Deliberate Xbox input switches immediately to Xbox.
+        update_prompt_device_with(&last, Some(PadKind::Xbox), true, false);
+        assert_eq!(last.load(Ordering::Relaxed), PromptDevice::Xbox as u8);
+
+        // Controller-only mode (`mnk_active == false`) ignores M&K activity.
+        update_prompt_device_with(&last, None, false, true);
+        assert_eq!(last.load(Ordering::Relaxed), PromptDevice::Xbox as u8);
+    }
+
+    #[test]
+    fn poll_interval_defaults_to_1000hz_and_clamps() {
+        assert_eq!(poll_interval_us(None), 1_000);
+        assert_eq!(poll_interval_us(Some("invalid")), 1_000);
+        assert_eq!(poll_interval_us(Some("50")), 250);
+        assert_eq!(poll_interval_us(Some(" 2000 ")), 2_000);
+        assert_eq!(poll_interval_us(Some("50000")), 16_000);
     }
 }

@@ -10,10 +10,13 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".foolery-root";
 
-/// The source tree this binary was compiled from.
-fn compiled_workspace_root() -> PathBuf {
+/// The source tree this binary was compiled from (`None` for anonymized release builds).
+fn compiled_workspace_root() -> Option<PathBuf> {
+    if option_env!("FOOLERY_ANON_BUILD").is_some_and(|v| v == "1") {
+        return None;
+    }
     // crates/foolery-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    Some(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join(".."))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -39,7 +42,8 @@ pub enum PolicyError {
 pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
     let resolved = resolve(path)?;
 
-    if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
+    if let Some(workspace) = compiled_workspace_root()
+        && let Ok(root) = std::fs::canonicalize(workspace)
         && root.join(ROOT_MARKER).is_file()
         && resolved.starts_with(&root)
     {

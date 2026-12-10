@@ -466,6 +466,8 @@ impl Update {
         if let Err(e) = commit(&self.dir, number, &self.name, display.unwrap_or(""), &blobs) {
             return io_error(&self.dir, &e);
         }
+        // A game save committed: the weather fix counts them (`crate::weather`).
+        crate::weather::saved(&self.name);
         // The old version is garbage now; a crash here leaves it for later.
         if let Some(old) = &current {
             let _ = std::fs::remove_dir_all(&old.dir);
@@ -893,8 +895,94 @@ fn async_saves() -> bool {
             on = !off,
             "game save: updates written on a thread of ours, in the order the title submits them (FOOLERY_ASYNC_SAVES)"
         );
+        if !off {
+            flush_on_console_close();
+        }
         !off
     })
+}
+
+/// How long an ending run waits for saves still being written: `FOOLERY_SAVE_FLUSH_MS` (default 8000, `0`: not
+/// at all, at most 60000). A save is a few MB written in well under a second; the budget is for a slow or
+/// sleeping disk, and the process ends anyway once it runs out.
+fn flush_budget() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    std::time::Duration::from_millis(*MS.get_or_init(|| {
+        parse_flush_ms(std::env::var("FOOLERY_SAVE_FLUSH_MS").ok().as_deref())
+    }))
+}
+
+fn parse_flush_ms(value: Option<&str>) -> u64 {
+    match value.map(str::trim) {
+        None | Some("") => 8000,
+        Some(v) if matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "no") => 0,
+        Some(v) => v.parse::<u64>().map_or(8000, |ms| ms.min(60_000)),
+    }
+}
+
+std::thread_local! {
+    /// Set on a thread while it writes an update: a flush there would wait for itself.
+    static WRITING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Saves submitted and not yet on disk.
+fn unwritten() -> u64 {
+    let taken = TICKETS.load(std::sync::atomic::Ordering::SeqCst);
+    let t = TURNS.0.lock().unwrap_or_else(|e| e.into_inner());
+    // Tickets below `next` have ended; ended ones above it wait in `skipped`.
+    taken.saturating_sub(t.next).saturating_sub(t.skipped.len() as u64)
+}
+
+/// Before the process ends (the title exits or terminates itself, the window is closed, the console is closed, the
+/// host GPU fails): waits, within [`flush_budget`], until every update submitted so far is on disk, so the last save
+/// is never lost to an asynchronous write cut short. Returns whether nothing was left unwritten. Any thread; at once
+/// when no save is pending (and always with `FOOLERY_ASYNC_SAVES=0`, where a submit returns once written).
+pub fn flush(why: &str) -> bool {
+    if WRITING.with(std::cell::Cell::get) {
+        return unwritten() <= 1;
+    }
+    let pending = unwritten();
+    if pending == 0 {
+        return true;
+    }
+    let budget = flush_budget();
+    let started = std::time::Instant::now();
+    tracing::info!(pending, why, budget_ms = budget.as_millis() as u64, "game save: writing pending saves before the process ends");
+    let (lock, turn) = &TURNS;
+    let mut t = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let taken = TICKETS.load(std::sync::atomic::Ordering::SeqCst);
+        let left = taken.saturating_sub(t.next).saturating_sub(t.skipped.len() as u64);
+        if left == 0 {
+            drop(t);
+            tracing::info!(ms = started.elapsed().as_millis() as u64, why, "game save: pending saves are on disk");
+            return true;
+        }
+        let Some(rest) = budget.checked_sub(started.elapsed()).filter(|r| !r.is_zero()) else {
+            drop(t);
+            tracing::warn!(left, why, "game save: saves still being written when the process ends (FOOLERY_SAVE_FLUSH_MS)");
+            return false;
+        };
+        t = turn.wait_timeout(t, rest).unwrap_or_else(|e| e.into_inner()).0;
+    }
+}
+
+/// Closing the console window, Ctrl+C, logging off or shutting down end the process from a handler thread, which
+/// Windows gives a few seconds: the pending saves are written first, then the default handling goes on.
+fn flush_on_console_close() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+        unsafe extern "system" fn on_ctrl(kind: u32) -> windows_sys::core::BOOL {
+            // CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN.
+            if kind <= 6 {
+                flush("console closed");
+            }
+            0
+        }
+        // SAFETY: a handler of the right type, kept for the process's life.
+        unsafe { SetConsoleCtrlHandler(Some(on_ctrl), 1) };
+    }
 }
 
 /// The order of asynchronous submits: each takes a ticket on the title's thread as it submits,
@@ -943,7 +1031,9 @@ extern "system" fn submit_async(_: This, update: *const Update, block: *mut Asyn
     let hr = xasync::pending_with(block, identity, move || {
         wait_turn(ticket);
         let started = std::time::Instant::now();
+        WRITING.with(|w| w.set(true));
         let hr = update.submit();
+        WRITING.with(|w| w.set(false));
         end_turn(ticket);
         tracing::debug!(ms = started.elapsed().as_millis() as u64, hr, "game save: update written");
         if hr < 0 { Err(hr) } else { Ok(Vec::new()) }
@@ -994,8 +1084,19 @@ static VTABLE: Methods<30> = Methods([
 
 #[cfg(test)]
 mod turn_tests {
-    use super::{end_turn, wait_turn};
+    use super::{end_turn, parse_flush_ms, wait_turn};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn save_flush_budget_parses() {
+        assert_eq!(parse_flush_ms(None), 8000);
+        assert_eq!(parse_flush_ms(Some("")), 8000);
+        assert_eq!(parse_flush_ms(Some("off")), 0);
+        assert_eq!(parse_flush_ms(Some("0")), 0);
+        assert_eq!(parse_flush_ms(Some(" 2500 ")), 2500);
+        assert_eq!(parse_flush_ms(Some("999999")), 60_000);
+        assert_eq!(parse_flush_ms(Some("soon")), 8000);
+    }
 
     #[test]
     fn submits_run_in_ticket_order_and_skipped_tickets_pass() {

@@ -2074,6 +2074,7 @@ pub(crate) fn append_copies<'a>(copies: &mut Vec<CopyRef<'a>>, queued: &'a [Queu
             offset: q.offset,
             at: q.at,
             len: q.len,
+            alias_init: false,
         }));
     }
 }

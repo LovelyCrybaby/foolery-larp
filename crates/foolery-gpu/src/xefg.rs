@@ -129,7 +129,9 @@ struct Api {
     tag_constants: unsafe extern "C" fn(Handle, u32, *const FrameConstants) -> i32,
     set_present_id: unsafe extern "C" fn(Handle, u32) -> i32,
     last_status: unsafe extern "C" fn(Handle, *mut PresentStatus) -> i32,
+    destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_create: unsafe extern "C" fn(*mut c_void, *mut Handle) -> i32,
+    xell_destroy: unsafe extern "C" fn(Handle) -> i32,
     xell_sleep_mode: unsafe extern "C" fn(Handle, *const SleepParams) -> i32,
     xell_marker: unsafe extern "C" fn(Handle, u32, u32) -> i32,
     xell_sleep: unsafe extern "C" fn(Handle, u32) -> i32,
@@ -137,17 +139,61 @@ struct Api {
 
 static API: OnceLock<Result<Api, String>> = OnceLock::new();
 static VERSION: OnceLock<String> = OnceLock::new();
+static ASKED_OVERRIDE: AtomicU32 = AtomicU32::new(u32::MAX);
+static HAS_SWAP_CHAIN: AtomicBool = AtomicBool::new(false);
+static INIT_FAILED: AtomicBool = AtomicBool::new(false);
+static MAX_MULTIPLIER: AtomicU32 = AtomicU32::new(4);
 
-/// The multiplier asked for (`FOOLERY_XESS_FG`: 2 to 4; anything else: off).
-fn asked() -> u32 {
+fn env_asked() -> u32 {
     static ASKED: OnceLock<u32> = OnceLock::new();
     *ASKED.get_or_init(|| std::env::var("FOOLERY_XESS_FG").ok().and_then(|v| v.trim().trim_end_matches(['x', 'X']).parse().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(0))
 }
 
-/// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
-pub(crate) fn on() -> bool {
-    asked() > 0
+/// The multiplier asked for (`0`: off; `2..=4`: multiplier).
+fn asked() -> u32 {
+    match ASKED_OVERRIDE.load(Relaxed) {
+        u32::MAX => env_asked(),
+        n => n,
+    }
 }
+
+/// Updates the asked XeSS FG multiplier (`0` = paused/off, `2..=4` = target multiplier).
+pub(crate) fn set_asked(multiplier: u32) {
+    let val = if (2..=4).contains(&multiplier) { multiplier } else { 0 };
+    if ASKED_OVERRIDE.swap(val, Relaxed) != val || val == 0 {
+        INIT_FAILED.store(false, Relaxed);
+    }
+}
+
+/// Whether the process launched with an active XeSS FG proxy swap chain.
+pub(crate) fn has_swap_chain() -> bool {
+    HAS_SWAP_CHAIN.load(Relaxed)
+}
+
+pub(crate) fn max_multiplier() -> u32 {
+    MAX_MULTIPLIER.load(Relaxed)
+}
+
+/// XeSS frame generation is active for this run (the upscaler dispatch then gathers its inputs).
+pub(crate) fn on() -> bool {
+    if asked() == 0 {
+        return false;
+    }
+    HAS_SWAP_CHAIN.load(Relaxed) || running_none_yet()
+}
+
+/// Whether XeLL paces the title's frames: XeSS FG asked for before its swap chain is made, or Intel's swap chain
+/// presenting. XeLL sleeps once a frame in [`tag`] while that swap chain presents, generation paused from F10 or
+/// not, so AMD Anti-Lag 2 stands aside for all of it: the two never both hold the title's tick.
+pub(crate) fn paces() -> bool {
+    HAS_SWAP_CHAIN.load(Relaxed) || on()
+}
+
+fn running_none_yet() -> bool {
+    // Before swap_chain initialization, allow swap_chain() to check env/settings.
+    !SWAP_CHAIN_INIT_DONE.load(Relaxed)
+}
+static SWAP_CHAIN_INIT_DONE: AtomicBool = AtomicBool::new(false);
 
 /// The frames shown to each of the title's while XeSS FG generates now (0: not generating).
 static SHOWN_EACH: AtomicU32 = AtomicU32::new(0);
@@ -200,7 +246,9 @@ fn load() -> Result<Api, String> {
         tag_constants: f!(fg, c"xefgSwapChainTagFrameConstants"),
         set_present_id: f!(fg, c"xefgSwapChainSetPresentId"),
         last_status: f!(fg, c"xefgSwapChainGetLastPresentStatus"),
+        destroy: f!(fg, c"xefgSwapChainDestroy"),
         xell_create: f!(xell, c"xellD3D12CreateContext"),
+        xell_destroy: f!(xell, c"xellDestroyContext"),
         xell_sleep_mode: f!(xell, c"xellSetSleepMode"),
         xell_marker: f!(xell, c"xellAddMarkerData"),
         xell_sleep: f!(xell, c"xellSleep"),
@@ -239,6 +287,8 @@ struct Running {
     xell: Handle,
     id: u32,
     flags: u32,
+    max_interpolated: u32,
+    current_multiplier: u32,
     enabled: bool,
     tagged: bool,
 }
@@ -262,13 +312,15 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if !on() {
+    SWAP_CHAIN_INIT_DONE.store(true, Relaxed);
+    if asked() == 0 || INIT_FAILED.load(Relaxed) {
         return None;
     }
     let api = api()?;
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.
     if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
+        INIT_FAILED.store(true, Relaxed);
         tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
         return None;
     }
@@ -278,6 +330,8 @@ pub(crate) fn swap_chain(
     let mut fg = null_mut();
     // SAFETY: as above.
     if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
+        unsafe { (api.xell_destroy)(xell) };
+        INIT_FAILED.store(true, Relaxed);
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
         return None;
     }
@@ -306,23 +360,41 @@ pub(crate) fn swap_chain(
         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
     };
     if code != SUCCESS || chain.is_null() {
+        // SAFETY: `fg` and `xell` were created above and init failed; destroy both so no swap-chain locks leak.
+        unsafe {
+            (api.destroy)(fg);
+            (api.xell_destroy)(xell);
+        }
+        INIT_FAILED.store(true, Relaxed);
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let max_interp = props.max_supported_interpolations.max(1);
+    let interpolated = (asked() - 1).min(max_interp);
     // SAFETY: as above.
     unsafe { (api.set_interpolated)(fg, interpolated) };
+    MAX_MULTIPLIER.store(max_interp + 1, Relaxed);
     tracing::info!(
         version = VERSION.get().map_or("?", String::as_str),
         asked = asked(),
-        most = props.max_supported_interpolations + 1,
+        most = max_interp + 1,
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false });
+    HAS_SWAP_CHAIN.store(true, Relaxed);
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        max_interpolated: max_interp,
+        current_multiplier: interpolated + 1,
+        enabled: false,
+        tagged: false,
+    });
     SHOWN_EACH.store(0, Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
@@ -354,6 +426,17 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
         }
     }
     r.tagged = false;
+    let want_mult = asked();
+    if want_mult == 0 {
+        set_enabled(api, r, false);
+        return;
+    }
+    let clamped_interp = (want_mult - 1).min(r.max_interpolated);
+    if clamped_interp + 1 != r.current_multiplier {
+        // SAFETY: live context.
+        unsafe { (api.set_interpolated)(r.fg, clamped_interp) };
+        r.current_multiplier = clamped_interp + 1;
+    }
     let Some(input) = crate::dlssfg::take_for_xefg() else {
         COUNTS[NO_INPUTS].fetch_add(1, Relaxed);
         set_enabled(api, r, false);

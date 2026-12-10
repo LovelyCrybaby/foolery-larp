@@ -37,10 +37,13 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod settings;
+pub mod weather;
+pub mod weather_dynamic;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};
 pub use foolery_gpu::bvh;
+pub use foolery_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use foolery_gpu::cardmem;
 pub use foolery_gpu::cardzones;
 pub use foolery_gpu::dlss;

@@ -12,9 +12,9 @@ use crate::host::{CopyClass, CopyRef};
 pub(super) fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("FOOLERY_FEED_MERGE")
+        !std::env::var_os("FOOLERY_FEED_MERGE")
             .or_else(|| std::env::var_os("LARP_FEED_MERGE"))
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
     })
 }
 
@@ -46,6 +46,7 @@ pub(super) fn plan<'a>(queued: &'a [Queued], to: &'a ID3D12Resource) -> Vec<Copy
                     offset,
                     at: pos,
                     len,
+                    alias_init: false,
                 }),
             }
         },

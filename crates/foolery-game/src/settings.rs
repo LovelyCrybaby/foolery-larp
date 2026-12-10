@@ -34,8 +34,10 @@ pub enum Target {
     /// 2 on with boost.
     Reflex,
     /// What answers the title's upscaler (`foolery_gpu::dlss`): 0 the
-    /// title's own, 1 DLSS, 2 FSR.
+    /// title's own, 1 DLSS, 2 FSR, 3 XeSS.
     Upscaler,
+    /// FidelityFX upscaler version override (`foolery_gpu::fsr`): 0 auto, 1 3.1, 2 4.
+    FsrVersion,
     /// The upscaled picture's sharpening (`foolery_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
@@ -47,14 +49,31 @@ pub enum Target {
     /// The pictures frame generation makes to each of the title's frames
     /// (`foolery_gpu::dlssfg`): 0 none, 1 to 3.
     FrameGeneration,
-    /// What generates them (`foolery_gpu::dlssfg`): 1 DLSS, 2 FSR.
+    /// What generates them (`foolery_gpu::dlssfg`): 1 DLSS, 2 FSR, 3 XeSS.
     FrameGenerator,
+    /// FSR frame generation version override (`foolery_gpu::set_fg_version`): 0 auto, 1 3.1, 2 4.0.
+    FsrFgVersion,
+    /// Minimum anisotropic filtering level (`foolery_gpu::set_min_anisotropy`).
+    Anisotropy,
+    /// Edge vignette post-process (`FOOLERY_VIGNETTE`).
+    Vignette,
+    /// Depth-of-field post-process (`FOOLERY_DOF`).
+    DepthOfField,
+    /// Even frame pacing without catch-up bursts (`foolery_gpu::set_even_pacing`).
+    EvenPacing,
+    /// Base swap-chain buffer count (`foolery_gpu::set_swap_buffers`).
+    SwapBuffers,
+    /// Recover cleanly if a host command list fails to close (`foolery_gpu::set_close_recover`).
+    CloseRecover,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`foolery_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
     /// The title's first-person view (`foolery_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The title's stuck weather put right (`foolery_hle::weather`): 0 off,
+    /// 1 on. Read once, before the title starts.
+    WeatherFix,
     /// Display language for the layer's menu, overlay and advisor
     /// (`foolery_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -72,6 +91,7 @@ impl Target {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::FsrVersion => Some("auto"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -79,9 +99,17 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FsrFgVersion => Some("auto"),
+            Target::Anisotropy => Some("16"),
+            Target::Vignette => Some("on"),
+            Target::DepthOfField => Some("on"),
+            Target::EvenPacing => Some("on"),
+            Target::SwapBuffers => Some("auto"),
+            Target::CloseRecover => Some("on"),
             Target::TextureDetail => Some("full"),
             Target::Language => Some("English"),
             Target::FirstPerson => Some("off"),
+            Target::WeatherFix => Some("on"),
         }
     }
 
@@ -93,13 +121,22 @@ impl Target {
             Target::UpscalerScale
             | Target::Reflex
             | Target::Upscaler
+            | Target::FsrVersion
             | Target::Sharpening
             | Target::Exposure
             | Target::Borderless
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FsrFgVersion
+            | Target::Anisotropy
+            | Target::Vignette
+            | Target::DepthOfField
+            | Target::EvenPacing
+            | Target::SwapBuffers
+            | Target::CloseRecover
             | Target::TextureDetail
             | Target::FirstPerson
+            | Target::WeatherFix
             | Target::Language => false,
         }
     }
@@ -116,6 +153,13 @@ pub const fn size(width: u32, height: u32) -> f64 {
 pub fn size_of(v: f64) -> (u32, u32) {
     let n = v as u64;
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
+}
+
+/// True for resolutions wider than 16:9 (`width * 9 > height * 16` in `u64`),
+/// which activate the native ultrawide swap-chain and UI layout path.
+pub const fn is_native_ultrawide(res: (u32, u32)) -> bool {
+    let (w, h) = res;
+    w > 0 && h > 0 && (w as u64) * 9 > (h as u64) * 16
 }
 
 /// When a changed value reaches the game.
@@ -240,9 +284,18 @@ pub const SETTINGS: &[Setting] = &[
         // buffers at the config's size, once; nothing makes the back
         // buffers again for a changed size.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
+        // Wider than 16:9 (`is_native_ultrawide`): native ultrawide output on build
+        // 1.0.2.1 (the runner's `ultrawide_output`); the swap chain and the UI are made at
+        // that size.
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
+            c("3440x1440", size(3440, 1440)),
+            c("3840x1200", size(3840, 1200)),
+            c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -268,7 +321,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler",
         page: Page::Picture,
         label: "Upscaler",
-        about: "What upscales the picture: NVIDIA DLSS, or AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1), in place of the title's own, which renders at two thirds of the output size (off).",
+        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on RX 9000 cards, else FSR 3.1), or Intel XeSS, in place of the title's own upscaler (off).",
         target: Target::Upscaler,
         choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Reset,
@@ -278,7 +331,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_mode",
         page: Page::Picture,
         label: "Upscaler mode",
-        about: "Render size while DLSS or FSR upscales, each side as a part of the output's: native 1.0, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+        about: "Render size while DLSS, FSR or XeSS upscales, each side as a part of the output's: native 1.0, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, rounded to 16 pixels.",
         target: Target::UpscalerScale,
         choices: &[
             c("native", 1.0),
@@ -291,10 +344,20 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("FOOLERY_UPSCALER_SCALE"),
     },
     Setting {
+        key: "fsr_version",
+        page: Page::Picture,
+        label: "FSR version",
+        about: "FidelityFX upscaler version when FSR is selected: auto (FSR 4 on RX 9000, FSR 3.1 elsewhere), 3.1, or 4.",
+        target: Target::FsrVersion,
+        choices: &[c("auto", 0.0), c("3.1", 1.0), c("4", 2.0)],
+        when: When::Reset,
+        env: Some("FOOLERY_FSR_VERSION"),
+    },
+    Setting {
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FSR's own (RCAS) under FSR, NVIDIA Image Scaling under DLSS/XeSS, none with the title's own upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -350,7 +413,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
-        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS or FSR upscaling.",
+        about: "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR makes one). Needs DLSS, FSR or XeSS upscaling.",
         target: Target::FrameGeneration,
         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0)],
         when: When::Now,
@@ -360,21 +423,101 @@ pub const SETTINGS: &[Setting] = &[
         key: "frame_generator",
         page: Page::Picture,
         label: "Frame generator",
-        about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, or AMD FSR's. Either works with either upscaler.",
+        about: "What generates the pictures between the title's frames: NVIDIA DLSS, AMD FSR, or Intel XeSS frame generation (XeSS FG is experimental and only works when enabled from the Launcher before start).",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("xess", 3.0)],
         when: When::Now,
         env: Some("FOOLERY_FRAME_GENERATOR"),
     },
     Setting {
+        key: "fsr_fg_version",
+        page: Page::Picture,
+        label: "FSR FG version",
+        about: "FSR Frame Generation runtime version: 3.1 includes moving-car and shadow de-ghosting; 4.0 disables car de-ghosting; auto uses the newest.",
+        target: Target::FsrFgVersion,
+        choices: &[c("auto", 0.0), c("3.1", 1.0), c("4.0", 2.0)],
+        when: When::Now,
+        env: Some("FOOLERY_FSR_FG_VERSION"),
+    },
+    Setting {
         key: "reflex",
         page: Page::Picture,
-        label: "NVIDIA Reflex",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
+        label: "Low latency (Reflex / AL2)",
+        about: "Reduces input-to-photon latency by pacing frame start and queueing: NVIDIA Reflex (with optional boost) on NVIDIA cards, AMD Anti-Lag 2 on AMD cards.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("FOOLERY_REFLEX"),
+    },
+    Setting {
+        key: "swap_buffers",
+        page: Page::Picture,
+        label: "Swap-chain buffers",
+        about: "Base DXGI back-buffer count (auto/3 for smooth FG pacing, 2 for minimum non-FG latency).",
+        target: Target::SwapBuffers,
+        choices: &[c("auto", 0.0), c("2", 2.0), c("3", 3.0)],
+        when: When::Now,
+        env: Some("FOOLERY_SWAP_BUFFERS"),
+    },
+    Setting {
+        key: "even_pacing",
+        page: Page::Picture,
+        label: "Even frame pacing",
+        about: "Smooths frame delivery and prevents fast catch-up bursts below the frame-rate cap.",
+        target: Target::EvenPacing,
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Now,
+        env: Some("FOOLERY_OPT_EVEN_PACING"),
+    },
+    Setting {
+        key: "close_recover",
+        page: Page::Picture,
+        label: "Command close recover",
+        about: "Resets and continues cleanly if a host command list refuses to close instead of aborting.",
+        target: Target::CloseRecover,
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Now,
+        env: Some("FOOLERY_CLOSE_RECOVER"),
+    },
+    Setting {
+        key: "anisotropy",
+        page: Page::Picture,
+        label: "Anisotropic filtering",
+        about: "Minimum anisotropic filtering floor applied to oblique textures (16x default; 1x leaves game default).",
+        target: Target::Anisotropy,
+        choices: &[c("16", 16.0), c("8", 8.0), c("4", 4.0), c("1", 1.0)],
+        when: When::Start("texture samplers are created once when rendering starts"),
+        env: Some("FOOLERY_MIN_ANISOTROPY"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "Post-process edge darkening around screen corners (off disables vignette at startup).",
+        target: Target::Vignette,
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Start("post-process vignette shaders are loaded at startup"),
+        env: Some("FOOLERY_VIGNETTE"),
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Post-process background blur in cutscenes and focus (off disables DoF at startup for sharper vistas).",
+        target: Target::DepthOfField,
+        choices: &[c("on", 1.0), c("off", 0.0)],
+        when: When::Start("depth-of-field shaders are loaded at startup"),
+        env: Some("FOOLERY_DOF"),
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Weather fix",
+        about: "Dynamic weather fix (sov87): releases weather that missions and scripts leave stuck, clears stale weather holds, fixes the title's weather clock and day-wrap bugs, and keeps the season in step with the story. Game build 1.0.2.1 only.",
+        target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Start("the hooks are placed once, before the title starts"),
+        env: Some("FOOLERY_WEATHER_FIX"),
     },
     Setting {
         key: "texture_detail",
@@ -575,3 +718,45 @@ pub const SETTINGS: &[Setting] = &[
     untested("timecycle_quality", "Time-of-day quality", "Quality of the time-of-day effects.", 0x61c, Kind::I32, QUALITY, When::Now),
     untested("manual_mip_bias", "Texture level bias", "Texture level bias added by hand (below 0 sharper, above 0 blurrier).", 0x620, Kind::F32, &[c("-2", -2.0), c("-1", -1.0), c("-0.5", -0.5), c("0", 0.0), c("0.5", 0.5), c("1", 1.0)], When::Now),
 ];
+
+#[cfg(test)]
+mod weather_fix_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "weather_fix").expect("weather_fix is no option");
+        assert_eq!((s.target, s.env), (Target::WeatherFix, Some("FOOLERY_WEATHER_VERIFIED")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // The hook is placed before the title runs, or not at all.
+        assert!(matches!(s.when, When::Start(_)));
+        // The layer's own: nothing of it goes into the title's settings block.
+        assert!(!s.target.in_block());
+        assert!(s.target.layer_default().is_some());
+    }
+}
+
+#[cfg(test)]
+mod ultrawide_tests {
+    use super::{SETTINGS, Target, is_native_ultrawide, size_of};
+
+    #[test]
+    fn native_ultrawide_detects_aspect_wider_than_16_9() {
+        for standard in [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720), (1920, 1200), (0, 0)] {
+            assert!(!is_native_ultrawide(standard), "{standard:?} should not be native ultrawide");
+        }
+        for uw in [(5120, 1440), (3840, 1600), (3440, 1440), (3840, 1200), (3840, 1080), (2560, 1080)] {
+            assert!(is_native_ultrawide(uw), "{uw:?} should be native ultrawide");
+        }
+    }
+
+    #[test]
+    fn every_ultrawide_preset_is_a_resolution_choice() {
+        let s = SETTINGS.iter().find(|s| s.key == "resolution").expect("resolution");
+        assert!(matches!(s.target, Target::OutputSize { .. }));
+        let sizes: Vec<_> = s.choices.iter().map(|c| size_of(c.value)).collect();
+        for uw in [(5120, 1440), (3840, 1600), (3440, 1440), (3840, 1200), (3840, 1080), (2560, 1080)] {
+            assert!(sizes.contains(&uw), "{uw:?}");
+        }
+    }
+}

@@ -1,20 +1,27 @@
-//! Fixes for FSR 3.1 frame generation, each swapping one of AMD's passes for a
-//! patched build ([`swap`]):
+//! Fixes for FSR 3.1 frame generation and temporal upscaling, each either
+//! swapping one of AMD's passes for a patched build ([`swap`]) or injecting
+//! motion-validated vehicle masks:
 //!
 //! - `LARP_FG_CAR_FIX`: in a chase camera the car stays still on screen while
 //!   the road streams under it, and AMD's generator drags the car's colour
-//!   across the road. [`mask`] marks the car each frame and hands the mark to
-//!   our disocclusion pass in the distortion field; road the car hid in one
-//!   real frame then takes its colour from the other.
+//!   across the road. [`mask`] marks the player's car and NPC vehicles each
+//!   frame and hands the mark to our disocclusion pass in the distortion field;
+//!   road a car hid in one real frame then takes its colour from the other.
 //! - `LARP_FG_CAR_SHADOW` (with the car fix): the shadow stays with the car
 //!   while the road moves, so its edge is drawn twice. Our interpolation pass
 //!   leans toward the real frames where they disagree next to the car.
 //! - `LARP_FG_EDGE_FIX`: a screen-edge fade, against the smeared band along
 //!   the screen's edges while the camera moves.
+//! - `FOOLERY_VEHICLE_REACTIVE`: injects a motion-validated reactive mask around
+//!   moving vehicles and trailing road pixels before FSR 4 / FSR 3.1 / XeSS
+//!   upscaling to eliminate NPC car and shadow ghosting automatically.
 //!
-//! FSR 3.1's generator in the shipped DLL only; FSR 4's ML generator is left alone.
+//! FSR 3.1's generator pass swaps apply to the shipped 3.1 DLL; vehicle
+//! reactive masking applies automatically across FSR 4, FSR 3.1, and XeSS.
 
 pub(crate) mod mask;
+pub(crate) mod post;
+pub(crate) mod reactive;
 pub(crate) mod swap;
 
 use std::sync::OnceLock;
@@ -32,6 +39,11 @@ pub(crate) fn edge_on() -> bool {
 pub(crate) fn shadow_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| on() && switch("FOOLERY_FG_CAR_SHADOW", "LARP_FG_CAR_SHADOW", "car fix's shadow"))
+}
+
+pub(crate) fn vehicle_reactive_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch("FOOLERY_VEHICLE_REACTIVE", "LARP_VEHICLE_REACTIVE", "vehicle reactive de-ghosting"))
 }
 
 pub(crate) fn wanted() -> swap::Wanted {

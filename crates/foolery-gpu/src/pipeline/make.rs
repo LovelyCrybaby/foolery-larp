@@ -62,6 +62,9 @@ pub(crate) struct Pending {
     dropped_once: AtomicBool,
     /// When a budgeted wait first dropped a draw with it ([`may_drop`]'s window starts there).
     dropped_since: OnceLock<Instant>,
+    /// When a draw first found it not made under `FOOLERY_PIPELINE_SKIP_MS` ([`skips`]): its
+    /// draws are dropped from then until the cap, then waited for as before.
+    skip_from: OnceLock<Instant>,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -88,6 +91,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             dropped_since: OnceLock::new(),
+            skip_from: OnceLock::new(),
             base: None,
         }
     }
@@ -108,6 +112,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             dropped_since: OnceLock::new(),
+            skip_from: OnceLock::new(),
             base: Some(base.clone()),
         }
     }
@@ -157,7 +162,9 @@ impl Pending {
         // since makes it now; one asking later finds it released.
         let compute = self.computes();
         let keep_all = keep_all_pipelines_enabled();
-        let keep_drawn = !compute && (keep_all || keep_drawn_pipeline(&self.key));
+        let keep_world = !compute && keep_world_load_enabled() && HOLD_RELEASED.load(Ordering::Relaxed);
+        let keep_drawn = !compute
+            && (keep_all || keep_world || keep_drawn_pipeline(&self.key) || (!is_precompiling() && super::used::wanted(&self.key)));
         let startup_critical = compute || keep_drawn;
         let precompiling = is_precompiling();
         let keep_resident = !precompiling && startup_critical && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
@@ -239,6 +246,9 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+            // The title's shadows: a far cascade is drawn once and kept, so a skipped caster
+            // stays missing and the shadow flickers (larp frontier exp10, `FOOLERY_SHADOW_WAIT`).
+            || (self.shaders.iter().any(|s| s.shadow) && crate::cullfirst::shadow_wait())
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -352,6 +362,18 @@ fn keep_all_pipelines_enabled() -> bool {
             );
         }
         on
+    })
+}
+
+fn keep_world_load_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_keep_drawn_pipelines(
+            std::env::var("FOOLERY_KEEP_WORLD_LOAD")
+                .ok()
+                .or_else(|| std::env::var("LARP_KEEP_WORLD_LOAD").ok())
+                .as_deref(),
+        )
     })
 }
 
@@ -487,9 +509,12 @@ pub(crate) fn ready_with(p: &Arc<Pending>, must_wait: bool) -> Option<&HostPipel
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            // `FOOLERY_KEEP_USED`: the bounded, most-recently-used list.
+            super::used::note(&p.key);
         }
     }
     if p.made.get().is_none() {
+        let _hitch = crate::hitch::Timed::new(crate::hitch::K::PipelineWaits, crate::hitch::K::PipelineWaitUs);
         start(p, REQUESTED);
         // (`FOOLERY_CULL_FIRST` / `FOOLERY_INDIRECT_WAIT`) Culling and indirect
         // pipelines wait however long they take: a dropped one leaves indirect
@@ -508,6 +533,9 @@ pub(crate) fn ready_with(p: &Arc<Pending>, must_wait: bool) -> Option<&HostPipel
                 p.dropped_once.store(true, Ordering::Relaxed);
                 let _ = p.dropped_since.get_or_init(Instant::now);
             }
+        } else if skips(p) {
+            // `FOOLERY_PIPELINE_SKIP_MS`: the draw is dropped while a worker makes
+            // the pipeline (queued ahead by `start` above).
         } else if waits_for_all() {
             // Work the title does once (bakes, skin, ray-tracing structures) always waits, smooth compiles or not:
             // dropped, it stays wrong for the run (black skin, broken ray tracing).
@@ -520,6 +548,74 @@ pub(crate) fn ready_with(p: &Arc<Pending>, must_wait: bool) -> Option<&HostPipel
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// `FOOLERY_PIPELINE_SKIP_MS=<ms>` (off unless set): in play, a draw whose graphics pipeline
+/// is not made yet is dropped, not waited for, until `<ms>` after the first such draw;
+/// from then on its draws wait for it as before. The pipeline is made by a worker
+/// meanwhile, so the frame goes on without that draw instead of standing until the driver
+/// has compiled it (mesh and pixel pairs took 0.4 to 0.6 s in play on an RX 7900 XTX).
+/// Never for a pipeline whose loss lasts ([`Pending::lasting`]: compute, the bake, shadows
+/// under `FOOLERY_SHADOW_WAIT`), never while the title is held at its menu ([`holding_input`]),
+/// and never while more than [`SKIP_QUEUED`] pipelines are being made (a cold start's world
+/// entry, where dropped draws of work the title carries from frame to frame stayed wrong).
+/// Indirect and culling draws never get here (they wait in full above).
+/// Ported from larp 1.3.0 (wizard369op/wizardslop, LARPSLOP 0.4.1).
+fn skips(p: &Pending) -> bool {
+    let Some(cap) = skip_cap() else { return false };
+    if p.lasting() || holding_input() || waiting() > SKIP_QUEUED {
+        return false;
+    }
+    let from = *p.skip_from.get_or_init(|| {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        if nth <= 16 || nth.is_power_of_two() {
+            tracing::info!(
+                being_made = waiting(),
+                key = %p.key,
+                nth,
+                "pipeline: draws with it are dropped while it is made (FOOLERY_PIPELINE_SKIP_MS)"
+            );
+        }
+        Instant::now()
+    });
+    let on = skip_window_open(from.elapsed(), cap);
+    if on {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    on
+}
+
+/// Whether a pipeline first skipped `elapsed` ago is still inside the skip cap.
+fn skip_window_open(elapsed: Duration, cap: Duration) -> bool {
+    elapsed < cap
+}
+
+/// Pipelines being made above which no draw is dropped for one ([`skips`]).
+const SKIP_QUEUED: u64 = 32;
+
+/// Draws dropped by [`skips`].
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The hitch line's (`crate::hitch`): pipelines made or loaded so far, those made on title
+/// threads, and draws dropped while their pipeline was made ([`skips`]).
+pub(crate) fn hitch_counts() -> [u64; 3] {
+    [made_so_far(), MADE_HERE.load(Ordering::Relaxed), SKIPPED.load(Ordering::Relaxed)]
+}
+
+/// `FOOLERY_PIPELINE_SKIP_MS` ([`skips`]).
+fn skip_cap() -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_wait_budget(std::env::var("FOOLERY_PIPELINE_SKIP_MS").ok().as_deref());
+        if let Some(d) = cap {
+            tracing::info!(
+                cap_ms = d.as_millis() as u64,
+                "pipelines: in play, draws are dropped while their graphics pipeline is made (FOOLERY_PIPELINE_SKIP_MS)"
+            );
+        }
+        cap
+    })
 }
 
 /// Whether a draw with `p` may still be dropped by a budgeted wait: before its first drop, and after it until the
@@ -923,6 +1019,16 @@ static HERE_NOW: AtomicU64 = AtomicU64::new(0);
 static BUSY: AtomicU64 = AtomicU64::new(0);
 static WORKERS: AtomicU64 = AtomicU64::new(0);
 
+/// Host pipelines kept resident since the start (graphics for draws,
+/// compute) and those made only for their blob and released.
+pub(crate) fn kept_counts() -> [u64; 3] {
+    [
+        KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        KEPT_COMPUTE.load(Ordering::Relaxed),
+        RELEASED.load(Ordering::Relaxed),
+    ]
+}
+
 /// Pipelines being made now, by workers and by title threads.
 pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
@@ -1055,6 +1161,8 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     static LISTED: std::sync::Once = std::sync::Once::new();
     if preload() {
         LISTED.call_once(listed);
+    } else {
+        HOLD_RELEASED.store(true, Ordering::Relaxed);
     }
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
@@ -1183,6 +1291,14 @@ static LISTED_DISCOVERED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
+/// Set once the startup menu preload hold ends so active world-load
+/// pipelines remain resident into Frame 1 without retaining the 112k menu preload.
+static HOLD_RELEASED: AtomicBool = AtomicBool::new(false);
+
+fn release_hold() {
+    HOLD.store(false, Ordering::Relaxed);
+    HOLD_RELEASED.store(true, Ordering::Relaxed);
+}
 
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
@@ -1374,13 +1490,13 @@ fn progress() {
             if finished_now != stuck.0 {
                 stuck = (finished_now, Instant::now());
             } else if hold && waiting > 0 && LISTED_QUEUED.load(Ordering::Relaxed) && stuck.1.elapsed() > Duration::from_secs(60) {
-                HOLD.store(false, Ordering::Relaxed);
+                release_hold();
                 tracing::warn!(left = waiting, "pipelines: none finished for 60 s; the title gets its input, the last few are made later");
             }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
-                    HOLD.store(false, Ordering::Relaxed);
+                    release_hold();
                     tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -1401,7 +1517,7 @@ fn progress() {
     });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "pipelines: no thread for their progress, the title is not held at its menu");
-        HOLD.store(false, Ordering::Relaxed);
+        release_hold();
     }
 }
 
@@ -1783,9 +1899,66 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     skip && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
+/// Mesh program at whose `DispatchMesh` AMD's RX 9000 driver loses the device (page fault, 0x887A0006): GPU crash
+/// records from RX 9000 cards stopped at it or at [`AMD_MESH_ASKED`] (the gun shop, a party's zoom).
+const AMD_MESH_RX9000: &str = "06a8af4c912176a2";
+/// The other mesh program such records stopped at (also the hospital scene's crash, 0x887A0005).
+const AMD_MESH_ASKED: &str = "4cc64e0e379e2541";
+/// The draw a card hung at in a story mission's dive (two players' crash logs stopped at it); with it left out the
+/// dive played to its end.
+const AMD_DIVE: &str = "d36148c34da53e8c";
+
+/// The programs `FOOLERY_AMD_LEAVE_OUT` leaves out on an AMD card (ported from jaxe, GPL-3.0-or-later; its players'
+/// crash logs: of the device removals that named the command the card stopped at, 7 of 10 stopped at one of these,
+/// on RX 7600 XT, RX 9070 and RX 9070 XT cards alike): unset or `default`, all three; `off` (or `0`, `none`), none;
+/// else a list of `default` and 16-digit hashes. A list without `default` replaces it.
+fn amd_leave_out_list(value: Option<&str>) -> Vec<String> {
+    let value = value.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("default");
+    if matches!(value.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+        return Vec::new();
+    }
+    let mut list: Vec<String> = Vec::new();
+    for token in value.split(',').map(|t| t.trim().to_ascii_lowercase()) {
+        let adds: Vec<String> = match token.as_str() {
+            "default" => vec![AMD_MESH_RX9000.to_owned(), AMD_MESH_ASKED.to_owned(), AMD_DIVE.to_owned()],
+            h if h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()) => vec![token.clone()],
+            _ => continue,
+        };
+        for add in adds {
+            if !list.contains(&add) {
+                list.push(add);
+            }
+        }
+    }
+    list
+}
+
+/// [`amd_leave_out_list`] for this host: none on a card that is not AMD's.
+fn amd_leave_out() -> &'static [String] {
+    static HASHES: OnceLock<Vec<String>> = OnceLock::new();
+    // (Read once the device is up: before it, nothing is left out and nothing is kept.)
+    let Some(host) = crate::host::host() else { return &[] };
+    HASHES.get_or_init(|| {
+        if !host.is_amd() {
+            return Vec::new();
+        }
+        let list = amd_leave_out_list(std::env::var("FOOLERY_AMD_LEAVE_OUT").ok().as_deref());
+        if !list.is_empty() {
+            tracing::info!(
+                programs = ?list,
+                "pipelines: AMD driver crash workarounds: these programs are left out (FOOLERY_AMD_LEAVE_OUT=off draws them)"
+            );
+        }
+        list
+    })
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in FOOLERY_LEAVE_OUT");
+    }
+    if shaders.iter().any(|s| amd_leave_out().iter().any(|h| s.hash.eq_ignore_ascii_case(h))) {
+        return Some("AMD driver crash workaround (FOOLERY_AMD_LEAVE_OUT=off draws it)");
     }
     if amd_glass_left_out(shaders) {
         return Some("AMD amdxc64 breakable-glass prepass crash workaround (FOOLERY_AMD_GLASS_PREPASS=1 keeps it)");
@@ -1796,6 +1969,15 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_window_closes_at_the_cap() {
+        let cap = Duration::from_millis(1500);
+        assert!(skip_window_open(Duration::ZERO, cap));
+        assert!(skip_window_open(Duration::from_millis(1499), cap));
+        assert!(!skip_window_open(Duration::from_millis(1500), cap));
+        assert!(!skip_window_open(Duration::from_secs(10), cap));
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
@@ -1817,5 +1999,21 @@ mod tests {
         assert!(!parse_glass_prepass(Some("1"), true, false));
         assert!(parse_glass_prepass(Some("0"), true, true));
         assert!(parse_glass_prepass(Some("off"), true, true));
+    }
+}
+
+#[cfg(test)]
+mod amd_leave_out_tests {
+    use super::amd_leave_out_list;
+
+    #[test]
+    fn default_off_and_lists() {
+        assert_eq!(amd_leave_out_list(None).len(), 3);
+        assert_eq!(amd_leave_out_list(Some("default")).len(), 3);
+        assert!(amd_leave_out_list(Some("off")).is_empty());
+        assert!(amd_leave_out_list(Some("0")).is_empty());
+        assert_eq!(amd_leave_out_list(Some("0123456789abcdef")), vec!["0123456789abcdef".to_owned()]);
+        assert_eq!(amd_leave_out_list(Some("default,0123456789ABCDEF")).len(), 4);
+        assert!(amd_leave_out_list(Some("junk")).is_empty());
     }
 }

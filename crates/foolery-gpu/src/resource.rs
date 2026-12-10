@@ -2146,9 +2146,11 @@ pub(crate) fn is_resource(this: This) -> bool {
     !this.is_null() && unsafe { (*this).table() } == RESOURCE_FUNCTIONS.0.as_ptr()
 }
 
-/// The host's description of the texture the title describes with `desc`:
-/// what [`host_texture`] makes it with.
-fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
+/// The host's description of the texture the title describes with `desc`.
+/// `castable_srgb`: when true, UAV-written sRGB formats use their typed linear
+/// UNORM format (`28`/`87`/`88`) instead of `_TYPELESS`, paired with a castable
+/// format list (`formatviews::casts_for`) so RDNA 4 keeps DCC active.
+fn host_desc_for(desc: &ResourceDesc, castable_srgb: bool) -> ResourceDesc {
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
     let mut d = *desc;
     d.layout = 0;
@@ -2174,12 +2176,22 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     {
         d.format = typeless;
     }
-    // The host has no sRGB unordered access: such textures are typeless,
-    // their unordered access views plain UNORM.
-    if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
-        d.format = family(d.format);
+    // The host has no sRGB unordered access: use typed UNORM + castable sRGB
+    // on RDNA 4 (`CreateCommittedResource3`) when enabled, else typeless.
+    if d.flags & UNORDERED != 0
+        && let Some(&(_, unorm)) = SRGB.iter().find(|&&(srgb, _)| srgb == d.format)
+    {
+        d.format = if castable_srgb && d.flags & DEPTH == 0 && d.sample_count <= 1 {
+            unorm
+        } else {
+            family(d.format)
+        };
     }
     d
+}
+
+fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
+    host_desc_for(desc, false)
 }
 
 /// A host texture like the title's: same description, in GPU memory,
@@ -2207,7 +2219,10 @@ fn host_texture(
         return None;
     }
     let host = crate::host::host()?;
-    let d = host_desc(desc);
+    let cast_srgb = title.is_some()
+        && crate::formatviews::castable_srgb_enabled()
+        && crate::formatviews::casting().is_some();
+    let d = host_desc_for(desc, cast_srgb);
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
@@ -2279,7 +2294,9 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
-    let make = |casts: &[u32]| {
+    let make = |fmt: u32, casts: &[u32]| {
+        let mut local_desc1 = desc1;
+        local_desc1.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(fmt as i32);
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
@@ -2291,7 +2308,7 @@ fn host_texture(
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
-                    &desc1,
+                    &local_desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
@@ -2326,7 +2343,7 @@ fn host_texture(
             device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
-                &desc1,
+                &local_desc1,
                 D3D12_BARRIER_LAYOUT(state as i32),
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                 None::<&ID3D12ProtectedResourceSession>,
@@ -2336,7 +2353,7 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
-    let mut made = make(&casts);
+    let mut made = make(d.format, &casts);
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -2350,7 +2367,8 @@ fn host_texture(
             );
         });
         casts.clear();
-        made = make(&casts);
+        let fallback_fmt = if cast_srgb { host_desc(desc).format } else { d.format };
+        made = make(fallback_fmt, &casts);
     }
     match made {
         Ok(Some(t)) => {
@@ -2746,7 +2764,8 @@ pub(crate) extern "system" fn create_at_address(
                 Box::default(),
             );
         } else if let Some(title) = footprint(&desc) {
-            let d = host_desc(&desc);
+            let cast_srgb = crate::formatviews::castable_srgb_enabled() && crate::formatviews::casting().is_some();
+            let d = host_desc_for(&desc, cast_srgb);
             // SAFETY: the description has the host layout (as in
             // `host_texture`).
             let plain = unsafe { std::ptr::from_ref(&d).cast::<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC>().read() };
@@ -3112,9 +3131,90 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
+fn parse_texture_at_cache(raw: Option<&str>) -> bool {
+    raw.map(str::trim).is_some_and(|v| {
+        v.eq_ignore_ascii_case("1")
+            || v.eq_ignore_ascii_case("on")
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Opt-in per-thread cache for [`texture_at`] (`FOOLERY_TEXTURE_AT_CACHE`, default
+/// off / `0`; `1`/`on`/`true`/`yes` enables). Ported from larp 1.3.0.
+fn texture_at_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_texture_at_cache(std::env::var("FOOLERY_TEXTURE_AT_CACHE").ok().as_deref());
+        if on {
+            tracing::info!("resource: FOOLERY_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
+        }
+        on
+    })
+}
+
+/// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
+const TEXTURE_AT_TLS_MAX: usize = 16_384;
+
+/// Bounded per-thread cache mapping canonicalized `(address, placed_desc_key)`
+/// to `PLACED_TEXTURES` entries (`PLACED_TEXTURES` is append-only for the life
+/// of the process).
+struct TextureAtCache {
+    entries: crate::host::FastMap<(u64, [u32; 14]), usize>,
+    max: usize,
+}
+
+impl TextureAtCache {
+    fn new(max: usize) -> Self {
+        Self { entries: crate::host::FastMap::default(), max }
+    }
+
+    fn get_or_insert_with(
+        &mut self,
+        address: u64,
+        key: [u32; 14],
+        lookup: impl FnOnce(u64, &[u32; 14]) -> Option<usize>,
+    ) -> Option<usize> {
+        if let Some(&r) = self.entries.get(&(address, key)) {
+            return Some(r);
+        }
+        let r = lookup(address, &key)?;
+        if self.entries.len() >= self.max {
+            self.entries.clear();
+        }
+        self.entries.insert((address, key), r);
+        Some(r)
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
+///
+/// With `FOOLERY_TEXTURE_AT_CACHE=1` (opt-in, default off), each recording thread
+/// caches canonicalized `(address, placed_desc_key(desc)) -> This` entries
+/// locally to avoid locking `PLACED_TEXTURES` and walking its `BTreeMap` on
+/// repeated draws. `PLACED_TEXTURES` is append-only for the lifetime of the
+/// process, so cached non-null pointers remain valid for the run. (With the
+/// cache on, the diagnostics-only `placed_filler_twins` count only sees
+/// first lookups per thread.)
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    if !texture_at_cache_on() {
+        return texture_at_table(address, desc);
+    }
+    let key = placed_desc_key(desc);
+    thread_local! {
+        static SEEN: std::cell::RefCell<TextureAtCache> =
+            std::cell::RefCell::new(TextureAtCache::new(TEXTURE_AT_TLS_MAX));
+    }
+    SEEN.with(|s| {
+        s.borrow_mut()
+            .get_or_insert_with(address, key, |a, _| texture_at_table(a, desc).map(|p| p as usize))
+            .map(|r| r as This)
+    })
+}
+
+/// [`texture_at`] from the shared `PLACED_TEXTURES` table.
+fn texture_at_table(address: u64, desc: &[u32; 14]) -> Option<This> {
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
@@ -3398,3 +3498,36 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod texture_at_cache_tests {
+    use super::*;
+
+    #[test]
+    fn texture_at_cache_defaults_off_and_honors_enable_values() {
+        assert!(!parse_texture_at_cache(None));
+        assert!(!parse_texture_at_cache(Some("")));
+        assert!(!parse_texture_at_cache(Some("0")));
+        assert!(!parse_texture_at_cache(Some("off")));
+        assert!(!parse_texture_at_cache(Some("invalid")));
+        assert!(parse_texture_at_cache(Some("1")));
+        assert!(parse_texture_at_cache(Some("on")));
+        assert!(parse_texture_at_cache(Some("TRUE")));
+        assert!(parse_texture_at_cache(Some(" yes ")));
+    }
+
+    #[test]
+    fn texture_at_cache_hits_skip_lookup_and_misses_are_not_cached() {
+        let mut cache = TextureAtCache::new(2);
+        let key = [7u32; 14];
+        let mut lookups = 0;
+        assert_eq!(cache.get_or_insert_with(1, key, |_, _| { lookups += 1; None }), None);
+        assert_eq!(cache.get_or_insert_with(1, key, |_, _| { lookups += 1; Some(42) }), Some(42));
+        assert_eq!(cache.get_or_insert_with(1, key, |_, _| { lookups += 1; Some(43) }), Some(42));
+        assert_eq!(lookups, 2);
+        // Bounded: a third entry clears the table first.
+        cache.get_or_insert_with(2, key, |_, _| Some(1));
+        cache.get_or_insert_with(3, key, |_, _| Some(2));
+        assert!(cache.entries.len() <= 2);
+    }
+}

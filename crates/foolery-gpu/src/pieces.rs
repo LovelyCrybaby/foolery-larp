@@ -822,6 +822,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         offset,
         at: offset_in + at,
         len: len as u64,
+        alias_init: false,
     });
     HAS_COPIES.store(true, Ordering::Release);
 }

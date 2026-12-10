@@ -26,12 +26,45 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+/// The commit the program is built from, for the first line of its log
+/// (`src/header.rs`): `FOOLERY_COMMIT` where the build sets it (a source
+/// archive has no repository), else what git says of the checkout, with
+/// `-dirty` when tracked files differ from it. "unknown" without either.
+fn source_commit() {
+    println!("cargo:rerun-if-env-changed=FOOLERY_COMMIT");
+    println!("cargo:rerun-if-env-changed=FOOLERY_BUILD");
+    let git = |args: &[&str]| -> Option<String> {
+        let out = Command::new("git").args(args).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        (out.status.success() && !text.trim().is_empty()).then(|| text.trim().to_owned())
+    };
+    // A commit or a checkout moves HEAD's log (a linked worktree has its own).
+    for file in ["HEAD", "logs/HEAD"] {
+        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    let commit = std::env::var("FOOLERY_COMMIT").ok().filter(|c| !c.trim().is_empty()).or_else(|| {
+        let commit = git(&["rev-parse", "--short=12", "HEAD"])?;
+        let dirty = Command::new("git").args(["diff", "--quiet", "HEAD"]).status().is_ok_and(|s| !s.success());
+        Some(if dirty { format!("{commit}-dirty") } else { commit })
+    });
+    let commit = commit.unwrap_or_else(|| "unknown".to_owned());
+    let commit: String = commit.trim().chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_')).collect();
+    println!("cargo:rustc-env=FOOLERY_COMMIT_BUILT={commit}");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         embed_icon();
+    } else if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        gnu_exports_and_icon();
     }
     replacements();
 }
@@ -77,6 +110,29 @@ fn embed_icon() {
             .expect("run rc.exe");
         assert!(status.success(), "rc.exe failed to compile thanos_icon.rc");
         println!("cargo:rustc-link-arg-bins={}", res_file.display());
+    }
+}
+
+/// A MinGW (`x86_64-pc-windows-gnu`) build: the same two data exports through a module-definition
+/// file, and the icon through `windres` when it is there.
+fn gnu_exports_and_icon() {
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let def = out_dir.join("thanos_exports.def");
+    std::fs::write(&def, "EXPORTS\n    D3D12SDKVersion DATA\n    D3D12SDKPath DATA\n").expect("write thanos_exports.def");
+    println!("cargo:rustc-link-arg-bins={}", def.display());
+    let ico = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("thanos_larp.ico");
+    println!("cargo:rerun-if-changed={}", ico.display());
+    if !ico.is_file() {
+        return;
+    }
+    let windres = std::env::var("WINDRES").unwrap_or_else(|_| "x86_64-w64-mingw32-windres".into());
+    let rc_file = out_dir.join("thanos_icon.rc");
+    let obj = out_dir.join("thanos_icon.o");
+    std::fs::write(&rc_file, format!("1 ICON \"{}\"\n", ico.display().to_string().replace('\\', "/")))
+        .expect("write thanos_icon.rc");
+    match Command::new(&windres).arg(&rc_file).arg("-O").arg("coff").arg("-o").arg(&obj).status() {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", obj.display()),
+        _ => println!("cargo:warning={windres} not usable; skipping PE icon embed"),
     }
 }
 

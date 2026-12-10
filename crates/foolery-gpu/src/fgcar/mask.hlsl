@@ -6,8 +6,8 @@
 // over vehicle pixels until the depth jumps. Around the car's box the field
 // also marks a fading zone where its shadow can fall.
 //
-// PASS 0 NEAREST, 1 MARK, 2 ROWS, 3 COLUMNS, 4 FIELD, 5 BOX, 6 UNDER, run as
-// NEAREST, MARK, ROWS/COLUMNS, BOX, UNDER, FIELD.
+// PASS 0 NEAREST, 1 MARK, 2 ROWS, 3 COLUMNS, 4 FIELD, 5 BOX, 6 UNDER, 7 TRAFFIC, run as
+// NEAREST, MARK, ROWS/COLUMNS, BOX, UNDER, FIELD, TRAFFIC.
 
 Texture2D<uint2> Stencil : register(t0);
 Texture2D<float2> Motion : register(t1);
@@ -139,7 +139,7 @@ static const int Slack = 8;
 
 bool MarkedAt(int2 q, bool previous)
 {
-    return previous ? MarkBefore.Load(int3(q, 0)) != 0 : Mark[q] != 0;
+    return ((previous ? MarkBefore.Load(int3(q, 0)) : Mark[q]) & 1u) != 0;
 }
 
 // The strip's weight at p (0 none), from the nearest marked pixel above in
@@ -326,14 +326,23 @@ void main(uint2 p : SV_DispatchThreadID)
         return;
     bool now = false;
     bool before = false;
+    bool npcNow = false;
+    bool npcBefore = false;
     const int2 last = int2(RenderSize) - 1;
     for (int y = -Dilate; y <= Dilate; ++y)
     {
         for (int x = -Dilate; x <= Dilate; ++x)
         {
             const int2 q = clamp(int2(p) + int2(x, y), int2(0, 0), last);
-            now = now || Mark[q] != 0;
-            before = before || (BeforeValid != 0 && MarkBefore.Load(int3(q, 0)) != 0);
+            const uint m = Mark[q];
+            const uint mb = BeforeValid != 0 ? MarkBefore.Load(int3(q, 0)) : 0u;
+            now = now || (m & 1u) != 0;
+            before = before || (mb & 1u) != 0;
+            if (abs(x) <= 1 && abs(y) <= 1)
+            {
+                npcNow = npcNow || ((m & 1u) == 0 && Vehicle(q));
+                npcBefore = npcBefore || (mb & 2u) != 0;
+            }
         }
     }
     const uint4 box = LoadBox();
@@ -372,11 +381,11 @@ void main(uint2 p : SV_DispatchThreadID)
         }
     }
     float2 field;
-    field.x = body ? Unit : (now ? StripLevel(weightNow, ShadowZone != 0) : (zone > 0.0f ? ZoneUnit * (0.26f + 0.12f * zone) : 0.0f));
+    field.x = (body || npcNow) ? Unit : (now ? StripLevel(weightNow, ShadowZone != 0) : (zone > 0.0f ? ZoneUnit * (0.26f + 0.12f * zone) : 0.0f));
     if (BeforeValid == 0)
-        field.y = body || now ? (body ? Unit : StripLevel(weightNow, false)) : 0.0f;
+        field.y = (body || now || npcNow) ? ((body || npcNow) ? Unit : StripLevel(weightNow, false)) : 0.0f;
     else
-        field.y = bodyBefore ? Unit : (before ? StripLevel(weightBefore, false) : 0.0f);
+        field.y = (bodyBefore || npcBefore) ? Unit : (before ? StripLevel(weightBefore, false) : 0.0f);
     if (p.y == 0 && p.x < ZoomBits)
         field = float2(((ZoomCode() >> (ZoomBits - 1 - p.x)) & 1u) != 0 ? Unit : 0.0f, 0.0f);
     Field[p] = field;
@@ -445,6 +454,19 @@ void main(uint2 p : SV_DispatchThreadID)
     const float road = RoadMotionPx(box);
     if (road >= UnderLeastRoadPx && MotionPx(int2(p)) <= max(StillPx, UnderStillShare * road) + ZoomPx(int2(p)))
         Mark[p] = 1u;
+}
+
+#elif PASS == 7
+
+// Record NPC vehicles (bit 1 = 2u) into Mark for the next frame after
+// BOX/UNDER/FIELD finish reading player-car-only bit 0 (1u).
+[numthreads(8, 8, 1)]
+void main(uint2 p : SV_DispatchThreadID)
+{
+    if (any(p >= RenderSize))
+        return;
+    if (Mark[p] == 0u && Vehicle(int2(p)))
+        Mark[p] = 2u;
 }
 
 #endif

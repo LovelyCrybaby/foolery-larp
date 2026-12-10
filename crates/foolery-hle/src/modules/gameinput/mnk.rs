@@ -598,6 +598,8 @@ pub(crate) enum PromptMode {
     Auto,
     /// Always show keyboard & mouse keycaps.
     Keyboard,
+    /// Always show PlayStation button icons.
+    PlayStation,
     /// Always keep the title's stock Xbox button icons.
     Xbox,
 }
@@ -607,6 +609,7 @@ impl PromptMode {
         match self {
             Self::Auto => "auto",
             Self::Keyboard => "keyboard",
+            Self::PlayStation => "playstation",
             Self::Xbox => "xbox",
         }
     }
@@ -614,7 +617,8 @@ impl PromptMode {
     pub(crate) fn from_index(idx: usize) -> Self {
         match idx {
             1 => Self::Keyboard,
-            2 => Self::Xbox,
+            2 => Self::PlayStation,
+            3 => Self::Xbox,
             _ => Self::Auto,
         }
     }
@@ -623,7 +627,8 @@ impl PromptMode {
         match self {
             Self::Auto => 0,
             Self::Keyboard => 1,
-            Self::Xbox => 2,
+            Self::PlayStation => 2,
+            Self::Xbox => 3,
         }
     }
 
@@ -631,6 +636,7 @@ impl PromptMode {
         match v.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "keyboard" | "keys" | "mnk" | "pc" => Some(Self::Keyboard),
+            "playstation" | "ps" | "ps5" | "ps4" | "dualsense" => Some(Self::PlayStation),
             "xbox" | "gamepad" | "controller" | "off" => Some(Self::Xbox),
             _ => None,
         }
@@ -1116,7 +1122,7 @@ pub(crate) fn format_binding(control_key: &str) -> String {
 
 /// Whether Mouse & Keyboard mode is currently enabled (lock-free hot read).
 #[inline]
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     ensure_fast_init();
     FAST_ENABLED.load(Ordering::Relaxed)
 }
@@ -1157,7 +1163,7 @@ pub fn want_key_prompts() -> bool {
     match b.prompts {
         PromptMode::Auto => b.enabled,
         PromptMode::Keyboard => true,
-        PromptMode::Xbox => false,
+        PromptMode::PlayStation | PromptMode::Xbox => false,
     }
 }
 

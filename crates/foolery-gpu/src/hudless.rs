@@ -21,8 +21,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, MutexGuard};
 
 use windows::Win32::Graphics::Direct3D12::{
+    D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+    D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
     D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
-    ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_TRANSITION_BARRIER, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -166,12 +169,30 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(copy) = hudless_texture(texture, id) else { return };
     // To a layout that holds the copy's read, the copy, back to the layout
     // the draw's own preparation finds it in.
+    fn transition_copy(res: &ID3D12Resource, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES) -> D3D12_RESOURCE_BARRIER {
+        D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: unsafe { std::mem::transmute_copy(res) },
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+        }
+    }
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
-    // SAFETY: an open list; the source is in a copy-source layout in it,
-    // ours is a copy's destination; same size, one level, formats of one
-    // family.
-    unsafe { list.list.CopyResource(&copy, texture) };
+    // Leave `copy` in `NON_PIXEL_SHADER_RESOURCE` (`STATE_COMPUTE_READ`) so both
+    // Direct and FidelityFX Async Compute FG queues can read it with zero transitions.
+    // SAFETY: an open list; `texture` is in copy-source, `copy` rests in `NON_PIXEL_SHADER_RESOURCE`.
+    unsafe {
+        list.list.ResourceBarrier(&[transition_copy(&copy, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+        list.list.CopyResource(&copy, texture);
+        list.list.ResourceBarrier(&[transition_copy(&copy, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+    }
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&back));
     list.keep(&copy);
     // The host copy outlives the title's release of its resource until the
@@ -233,7 +254,7 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
         ours.Flags = D3D12_RESOURCE_FLAG_NONE;
         ours.Alignment = 0;
         let textures = (0..4)
-            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_COPY_DEST))
+            .map(|_| crate::dlssfg::texture(&ours, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
             .collect::<Option<Vec<_>>>()?;
         let textures: [ID3D12Resource; 4] = textures.try_into().ok()?;
         *slot = Some(HudlessTextures { size, format: format.0, textures });

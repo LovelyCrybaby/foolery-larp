@@ -187,13 +187,30 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    if asked == 0 {
-        return;
-    }
+    let mut asked = ASKED.load(Relaxed) & !0xFFFF;
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
+    // `FOOLERY_STREAM_AUTO=1` with no budget asked for at launch, on a card of 10 GiB or more (or
+    // one the system does not size; the launcher sets it only there): the pool starts at its
+    // floor (`FOOLERY_STREAM_FLOOR_MB`) and [`auto`] grows it while it is full and the card has
+    // room.
+    let physical = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+    let managed = asked == 0 && auto::on() && own != 0 && (physical == 0 || physical >= 10 << 30);
+    if managed {
+        let floor = auto::floor(own & !0xFFFF);
+        if floor >= own & !0xFFFF {
+            tracing::info!(
+                title_mb = own >> 20,
+                "streamed memory: the title's budget is not above the floor (FOOLERY_STREAM_AUTO); it stays"
+            );
+            return;
+        }
+        asked = floor;
+    }
+    if asked == 0 {
+        return;
+    }
     if own == 0 || asked >= own {
         tracing::warn!(
             asked_mb = asked >> 20,
@@ -210,12 +227,17 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
+            CATEGORY_OWN[i].store(c[0], Relaxed);
             c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
             at.write_volatile(c[1]);
         }
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
+    if managed {
+        auto::start(own, asked, auto::ceiling(own, asked, physical));
+        return;
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB (--stream-budget), its category budgets from {} MB to {} MB",
@@ -224,6 +246,114 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// The title's own category budgets, kept for [`auto`]'s rescaling.
+static CATEGORY_OWN: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+
+/// `FOOLERY_STREAM_AUTO=1` (larp RC2's, from jaxe, GPL-3.0-or-later): the pool budget starts at
+/// `FOOLERY_STREAM_FLOOR_MB` (the launcher's 3600 for Series X files; unset: the title's own, so
+/// nothing moves) and grows while the game runs, by the card's memory: up a step only while the
+/// pool is full and the card has [`auto::HEADROOM`] to spare under its target, for
+/// [`auto::GROW_TICKS`] looks in a row (jaxe: a bigger pool cost about 3 fps by itself on a 16 GB
+/// card), never over the ceiling. Unlike RC2's it never steps down: here a budget stepped down
+/// while the world ran had the title retry refused loads tens of thousands of times a frame
+/// (`crate::cardmem`), and the card's own pressure is met there.
+mod auto {
+    use super::*;
+
+    pub(super) const STEP: u64 = 256 << 20;
+    pub(super) const HEADROOM: u64 = 2 << 30;
+    pub(super) const GROW_TICKS: u32 = 5;
+    const TICK: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub(super) fn on() -> bool {
+        std::env::var("FOOLERY_STREAM_AUTO").is_ok_and(|v| matches!(v.trim(), "1" | "on"))
+    }
+
+    /// The least the pool goes to: `FOOLERY_STREAM_FLOOR_MB`, at most `start`; else `start`.
+    pub(super) fn floor(start: u64) -> u64 {
+        floor_from(std::env::var("FOOLERY_STREAM_FLOOR_MB").ok().as_deref(), start)
+    }
+
+    pub(super) fn floor_from(value: Option<&str>, start: u64) -> u64 {
+        value.and_then(|v| v.trim().parse::<u64>().ok()).map_or(start, |mb| (mb << 20).min(start)) & !0xFFFF
+    }
+
+    /// The most the pool grows to: the title's own on a card of 14 GiB or more (or one the
+    /// system does not size), else a third of the card.
+    pub(super) fn ceiling(own: u64, floor: u64, physical: u64) -> u64 {
+        let own = own & !0xFFFF;
+        if physical == 0 || physical >= (14 << 30) {
+            return own;
+        }
+        (physical / 3).max(floor).min(own) & !0xFFFF
+    }
+
+    /// The next pool budget from `now` with the pool's `pool_used` and the card's `used` and
+    /// `target`: up a step only while the pool is full and the card has [`HEADROOM`] to spare,
+    /// never over `ceiling`; else as it is.
+    pub(super) fn next(now: u64, ceiling: u64, pool_used: u64, used: u64, target: u64) -> u64 {
+        let to = if pool_used + STEP >= now && used + HEADROOM < target { (now + STEP).min(ceiling.max(now)) } else { now };
+        to & !0xFFFF
+    }
+
+    /// The pool's use as the title counts it (read without its lock: a step may be off by a
+    /// hand-out).
+    fn pool_used() -> u64 {
+        // SAFETY: the title's counter, eight bytes in its mapped image.
+        unsafe { (title().used as *const u64).read_volatile() }
+    }
+
+    /// The pool budget, then its category budgets in the title's ratio, for a pool of `to` (the
+    /// title's own `own`). Not under the title's lock: each is an aligned qword, only raised,
+    /// so a hand-out reading one meanwhile sees a budget the title had or the new one.
+    fn raise(own: u64, to: u64) {
+        let t = title();
+        for (i, c) in CATEGORY_OWN.iter().enumerate() {
+            let v = ((u128::from(c.load(Relaxed)) * u128::from(to) / u128::from(own)) as u64) & !0xFFFF;
+            // SAFETY: the title's category budgets, eight bytes each in its image.
+            unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(v) };
+        }
+        // SAFETY: the title's pool budget, eight bytes in its image.
+        unsafe { (t.budget as *mut u64).write_volatile(to) };
+    }
+
+    pub(super) fn start(own: u64, floor: u64, ceiling: u64) {
+        tracing::info!(
+            own_mb = own >> 20,
+            floor_mb = floor >> 20,
+            ceiling_mb = ceiling >> 20,
+            "streamed memory: the pool starts at its floor and grows with the card's room (FOOLERY_STREAM_AUTO)"
+        );
+        let _ = std::thread::Builder::new().name("foolery-stream-auto".into()).spawn(move || {
+            let mut full_ticks: u32 = 0;
+            let mut now = floor;
+            while now < ceiling {
+                std::thread::sleep(TICK);
+                let Some(f) = crate::cardmem::figures() else { continue };
+                let to = next(now, ceiling, pool_used(), f.used, f.target());
+                if to <= now {
+                    full_ticks = 0;
+                    continue;
+                }
+                full_ticks += 1;
+                if full_ticks < GROW_TICKS {
+                    continue;
+                }
+                full_ticks = 0;
+                raise(own, to);
+                tracing::info!(
+                    from_mb = now >> 20,
+                    to_mb = to >> 20,
+                    card_used_mb = f.used >> 20,
+                    card_target_mb = f.target() >> 20,
+                    "streamed memory: the pool was full and the card has room; it grows (FOOLERY_STREAM_AUTO)"
+                );
+                now = to;
+            }
+        });
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1011,6 +1141,11 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    // A budget asked for at launch that keeps the pool full: said once (larp #4320).
+    let refused = (c[REFUSED_BUDGET] * frames).round() as u64;
+    if starved_by_asked_budget(refused, ASKED.load(Relaxed)) && !STARVED_SAID.swap(true, Relaxed) {
+        tracing::warn!("{}", starved_line(refused, ASKED.load(Relaxed)));
+    }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
@@ -1066,6 +1201,75 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+/// Refusals for the title's budget in one memory line's period from which a budget asked for at
+/// launch is said to keep the pool full; start-up blips are a few (larp RC2, #4320).
+const STARVED_REFUSALS: u64 = 10_000;
+
+/// Whether `refused` hand-outs of one line's period show the budget asked for at launch (`asked`,
+/// bytes; 0: none, the title's own or `FOOLERY_STREAM_AUTO`'s) keeping the pool full.
+fn starved_by_asked_budget(refused: u64, asked: u64) -> bool {
+    asked != 0 && refused >= STARVED_REFUSALS
+}
+
+/// The WARN line, said once, for [`starved_by_asked_budget`].
+fn starved_line(refused: u64, asked: u64) -> String {
+    format!(
+        "streamed memory: the title's budget of {} MB was asked for at launch, and {refused} streamed loads were \
+         refused for it since the last memory line; the title asks for them again, so streamed models and textures \
+         stay lower-detail or missing. If the card has the memory, raise the streaming budget (--stream-budget, the \
+         launcher's Stream budget) or leave it at default",
+        asked >> 20
+    )
+}
+
+/// Whether [`starved_line`] was said.
+static STARVED_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+mod starved_tests {
+    #[test]
+    fn only_an_asked_budget_refusing_thousands_a_period_warns() {
+        use super::{starved_by_asked_budget, starved_line};
+        assert!(starved_by_asked_budget(28_034_417, 2600 << 20));
+        assert!(!starved_by_asked_budget(28_034_417, 0));
+        for (n, warns) in [(4, false), (9_999, false), (10_000, true)] {
+            assert_eq!(starved_by_asked_budget(n, 2600 << 20), warns, "{n}");
+        }
+        let line = starved_line(28_034_417, 2600 << 20);
+        assert!(line.contains("2600 MB") && line.contains("28034417 streamed loads"), "{line}");
+    }
+}
+
+#[cfg(test)]
+mod auto_tests {
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn next_moves_up_by_the_card_and_never_down() {
+        let (ceiling, target) = (6144 * MIB, 14000 * MIB);
+        // Pool full, card with room: up a step.
+        assert_eq!(super::auto::next(3600 * MIB, ceiling, 3600 * MIB, 8000 * MIB, target), 3856 * MIB);
+        // Pool not full: stays.
+        assert_eq!(super::auto::next(3600 * MIB, ceiling, 2000 * MIB, 8000 * MIB, target), 3600 * MIB);
+        // Card over its target, or without the headroom: stays (never down here).
+        assert_eq!(super::auto::next(4000 * MIB, ceiling, 4000 * MIB, 15000 * MIB, target), 4000 * MIB);
+        assert_eq!(super::auto::next(4000 * MIB, ceiling, 4000 * MIB, 12500 * MIB, target), 4000 * MIB);
+        // Never over the ceiling.
+        assert_eq!(super::auto::next(6000 * MIB, ceiling, 6000 * MIB, 8000 * MIB, target), ceiling);
+    }
+
+    #[test]
+    fn floor_and_ceiling() {
+        let own = 6144 * MIB;
+        assert_eq!(super::auto::floor_from(Some("3600"), own), 3600 * MIB);
+        assert_eq!(super::auto::floor_from(Some("9000"), own), own);
+        assert_eq!(super::auto::floor_from(None, own), own);
+        assert_eq!(super::auto::ceiling(own, 3600 * MIB, 16 << 30), own);
+        assert_eq!(super::auto::ceiling(own, 3600 * MIB, 12 << 30), 4096 * MIB);
+        assert_eq!(super::auto::ceiling(own, 3600 * MIB, 0), own);
+    }
 }
 
 #[cfg(test)]

@@ -17,6 +17,12 @@
 //!   automatically pauses while frames are generated (unless
 //!   `FOOLERY_ANTILAG2_FG=force` is explicitly requested) to avoid `amdxc64`'s
 //!   ~200 ms sleep-clamp feedback loop, and resumes automatically when FG stops.
+//! - Paired with the proxy, a safety switch ([`govern`]) watches the share of
+//!   each frame Anti-Lag 2 holds the tick: at 25% or more over 2 s
+//!   (`FOOLERY_ANTILAG2_FG_MAX_SHARE`) it pauses Anti-Lag 2 during frame
+//!   generation for 15, 30, then 60 s, and for the rest of the run after the
+//!   fourth trip. The launcher pauses it during frame generation outright
+//!   (`FOOLERY_ANTILAG2_FG=0`) unless asked otherwise.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -146,15 +152,31 @@ enum FgPairing {
     Force,
 }
 
+static WANTED_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Sets an explicit runtime override for Anti-Lag 2 (`None` uses `FOOLERY_ANTILAG2`).
+pub fn set_wanted(mode: Option<bool>) {
+    WANTED_OVERRIDE.store(
+        match mode {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+        Relaxed,
+    );
+}
+
 fn fg_pairing_mode() -> FgPairing {
     static MODE: OnceLock<FgPairing> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    let base = *MODE.get_or_init(|| {
         match std::env::var("FOOLERY_ANTILAG2_FG").ok().as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
             Some("force") => FgPairing::Force,
-            Some("1" | "on" | "true" | "yes") => FgPairing::ProxyOnly,
-            _ => FgPairing::Off,
+            Some("0" | "off" | "false" | "no") => FgPairing::Off,
+            _ if wanted_env() => FgPairing::ProxyOnly,
+            _ => FgPairing::ProxyOnly,
         }
-    })
+    });
+    if wanted() { base } else { FgPairing::Off }
 }
 
 fn wanted_env() -> bool {
@@ -167,24 +189,265 @@ fn wanted_env() -> bool {
 }
 
 fn wanted() -> bool {
-    if crate::xefg::on() {
+    if crate::xefg::paces() {
         return false;
     }
-    wanted_env()
+    match WANTED_OVERRIDE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => wanted_env(),
+    }
+}
+
+/// For the settings menu: how AMD Anti-Lag 2 stands now.
+pub fn status_text() -> String {
+    if crate::xefg::paces() {
+        return "Paused while XeSS FG (XeLL) is active".to_owned();
+    }
+    if !wanted() {
+        return String::new();
+    }
+    if let Some(Err(why)) = API.get() {
+        return format!("Not available: {why}");
+    }
+    if generating() && !paired() {
+        if FG_GAVE_UP.load(Relaxed) && fg_pairing_mode() == FgPairing::ProxyOnly {
+            return "Paused during frame gen for this run (safety switch)".to_owned();
+        }
+        let now = now_ms();
+        if in_fg_cooldown(now) && fg_pairing_mode() == FgPairing::ProxyOnly {
+            let left_s = FG_CLAMP_COOLDOWN_UNTIL_MS.load(Relaxed).saturating_sub(now).div_ceil(1000);
+            return format!("Paused during frame gen (safety switch, back in {left_s} s)");
+        }
+        if fg_pairing_mode() == FgPairing::Off {
+            return "Paused during frame gen (THANOS_ANTILAG2_FG=0)".to_owned();
+        }
+        return "Paused during frame gen (no FSR proxy bound)".to_owned();
+    }
+    if GIVEN.load(Relaxed) == MODE_ON {
+        if paired() && generating() {
+            return "Active (paired with FSR FG)".to_owned();
+        }
+        return "Active".to_owned();
+    }
+    "Ready (next frame)".to_owned()
+}
+
+/// Whether AMD Anti-Lag 2 pacing is enabled for the active non-XeFG path.
+pub(crate) fn active() -> bool {
+    wanted()
 }
 
 fn generating() -> bool {
     crate::dlssfg::generated_each() != 0 || crate::dlssfg::amd_presents_generated()
 }
 
+// The frame-generation safety switch ("governor").
+//
+// The switch it replaces tripped on 8 holds in a row of 50 ms or more and
+// started over at any hold under 35 ms: sustained holds of 35 to 50 ms never
+// tripped it, and those runs sat at about 17 fps for minutes (Anti-Lag 2
+// holding 40-56 ms of 57-64 ms frames). This one compares the time Anti-Lag 2
+// holds the title's tick with the time between ticks over a window: when the
+// holds take [`GOV_DEFAULT_SHARE`] or more of the frame time with frame
+// generation on, Anti-Lag 2 pauses for a cooldown that doubles at each trip
+// ([`GOV_BASE_COOLDOWN_MS`] up to [`GOV_MAX_COOLDOWN_MS`]); after
+// [`GOV_MAX_TRIPS`] trips it stays paused during frame generation for the rest
+// of the run. A trip is forgiven after [`GOV_CALM_MS`] without one.
+
+/// The window the holds are summed over before a verdict.
+const GOV_WINDOW_MS: u64 = 2_000;
+/// The least ticks a window needs for a verdict (a stall is not a pattern).
+const GOV_MIN_TICKS: u32 = 6;
+/// Ticks further apart than this (loading, a pause, a cooldown) are not counted.
+const GOV_MAX_FRAME_US: u64 = 1_000_000;
+/// The default share of the frame time the holds may take with frame generation
+/// on (`FOOLERY_ANTILAG2_FG_MAX_SHARE`, percent; `0` or `off` disables the switch).
+const GOV_DEFAULT_SHARE: f64 = 0.25;
+/// The first cooldown; each further trip doubles it up to [`GOV_MAX_COOLDOWN_MS`].
+const GOV_BASE_COOLDOWN_MS: u64 = 15_000;
+const GOV_MAX_COOLDOWN_MS: u64 = 60_000;
+/// Trips after which Anti-Lag 2 stays paused during frame generation for the run.
+const GOV_MAX_TRIPS: u32 = 4;
+/// Time without a trip after which one trip is forgiven.
+const GOV_CALM_MS: u64 = 120_000;
+
+/// While frame generation runs, Anti-Lag 2 stays paused until this time
+/// ([`now_ms`]; 0: no cooldown).
+static FG_CLAMP_COOLDOWN_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// The governor gave up: Anti-Lag 2 stays paused during frame generation.
+static FG_GAVE_UP: AtomicBool = AtomicBool::new(false);
+/// The last tick ([`frame_start`]), in microseconds since [`now_us`]'s epoch.
+static LAST_TICK_US: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> std::time::Instant {
+    static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
+    *EPOCH.get_or_init(std::time::Instant::now)
+}
+
+fn now_ms() -> u64 {
+    epoch().elapsed().as_millis() as u64
+}
+
+fn now_us() -> u64 {
+    epoch().elapsed().as_micros() as u64
+}
+
+fn in_fg_cooldown(now: u64) -> bool {
+    let until = FG_CLAMP_COOLDOWN_UNTIL_MS.load(Relaxed);
+    until != 0 && now < until
+}
+
+/// `FOOLERY_ANTILAG2_FG_MAX_SHARE`: the share of the frame time the holds may
+/// take (5 to 95 percent), `None` when the switch is off.
+fn governor_share() -> Option<f64> {
+    static SHARE: OnceLock<Option<f64>> = OnceLock::new();
+    *SHARE.get_or_init(|| {
+        let asked = std::env::var("FOOLERY_ANTILAG2_FG_MAX_SHARE").ok();
+        let share = parse_governor_share(asked.as_deref());
+        match share {
+            Some(s) => tracing::info!(
+                max_share_percent = format_args!("{:.0}", s * 100.0),
+                "Anti-Lag 2: frame-generation safety switch armed (FOOLERY_ANTILAG2_FG_MAX_SHARE)"
+            ),
+            None => tracing::info!("Anti-Lag 2: frame-generation safety switch off (FOOLERY_ANTILAG2_FG_MAX_SHARE)"),
+        }
+        share
+    })
+}
+
+fn parse_governor_share(value: Option<&str>) -> Option<f64> {
+    let Some(text) = value.map(str::trim) else {
+        return Some(GOV_DEFAULT_SHARE);
+    };
+    if ["0", "off", "false", "no"].iter().any(|v| text.eq_ignore_ascii_case(v)) {
+        return None;
+    }
+    match text.trim_end_matches('%').parse::<f64>() {
+        Ok(p) if (5.0..=95.0).contains(&p) => Some(p / 100.0),
+        _ => Some(GOV_DEFAULT_SHARE),
+    }
+}
+
+/// What the governor decided after a tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Verdict {
+    Keep,
+    /// Pause Anti-Lag 2 during frame generation for `cooldown_ms`.
+    Trip { cooldown_ms: u64, trips: u32, share: f64, hold_ms: f64, frame_ms: f64 },
+    /// Pause it during frame generation for the rest of the run.
+    GiveUp { trips: u32, share: f64, hold_ms: f64, frame_ms: f64 },
+}
+
+/// The holds and frame times of the window being summed, and the trips so far.
+#[derive(Debug, Default)]
+struct Governor {
+    window_start_ms: u64,
+    hold_us: u64,
+    frame_us: u64,
+    ticks: u32,
+    trips: u32,
+    /// The last trip, or the last forgiven one ([`GOV_CALM_MS`]).
+    last_trip_ms: u64,
+}
+
+impl Governor {
+    /// One tick: Anti-Lag 2 held it `hold_us`, the frame before it took
+    /// `frame_us` (tick to tick), at `now` ms, frame generation `fg`.
+    fn note(&mut self, fg: bool, hold_us: u64, frame_us: u64, now: u64, max_share: f64) -> Verdict {
+        if !fg {
+            self.clear_window();
+            return Verdict::Keep;
+        }
+        if self.trips > 0 && now.saturating_sub(self.last_trip_ms) >= GOV_CALM_MS {
+            self.trips -= 1;
+            self.last_trip_ms = now;
+        }
+        if frame_us == 0 || frame_us > GOV_MAX_FRAME_US {
+            return Verdict::Keep;
+        }
+        // A window left from before a pause (a cooldown, a load) starts over.
+        if self.ticks > 0 && now.saturating_sub(self.window_start_ms) > 2 * GOV_WINDOW_MS {
+            self.clear_window();
+        }
+        if self.ticks == 0 {
+            self.window_start_ms = now;
+        }
+        self.hold_us = self.hold_us.saturating_add(hold_us.min(frame_us));
+        self.frame_us = self.frame_us.saturating_add(frame_us);
+        self.ticks += 1;
+        if now.saturating_sub(self.window_start_ms) < GOV_WINDOW_MS || self.ticks < GOV_MIN_TICKS {
+            return Verdict::Keep;
+        }
+        let share = self.hold_us as f64 / self.frame_us.max(1) as f64;
+        let hold_ms = self.hold_us as f64 / f64::from(self.ticks) / 1000.0;
+        let frame_ms = self.frame_us as f64 / f64::from(self.ticks) / 1000.0;
+        self.clear_window();
+        if share < max_share {
+            return Verdict::Keep;
+        }
+        self.trips += 1;
+        self.last_trip_ms = now;
+        if self.trips >= GOV_MAX_TRIPS {
+            return Verdict::GiveUp { trips: self.trips, share, hold_ms, frame_ms };
+        }
+        let cooldown_ms = (GOV_BASE_COOLDOWN_MS << (self.trips - 1)).min(GOV_MAX_COOLDOWN_MS);
+        Verdict::Trip { cooldown_ms, trips: self.trips, share, hold_ms, frame_ms }
+    }
+
+    fn clear_window(&mut self) {
+        self.window_start_ms = 0;
+        self.hold_us = 0;
+        self.frame_us = 0;
+        self.ticks = 0;
+    }
+}
+
+static GOVERNOR: Mutex<Governor> =
+    Mutex::new(Governor { window_start_ms: 0, hold_us: 0, frame_us: 0, ticks: 0, trips: 0, last_trip_ms: 0 });
+
+/// The governor's share of a tick (title's update thread, [`frame_start`]).
+fn govern(fg: bool, hold_us: u64, frame_us: u64) {
+    let Some(max_share) = governor_share() else { return };
+    let now = now_ms();
+    let verdict = GOVERNOR.lock().unwrap_or_else(PoisonError::into_inner).note(fg, hold_us, frame_us, now, max_share);
+    match verdict {
+        Verdict::Keep => {}
+        Verdict::Trip { cooldown_ms, trips, share, hold_ms, frame_ms } => {
+            FG_CLAMP_COOLDOWN_UNTIL_MS.store(now.saturating_add(cooldown_ms), Relaxed);
+            tracing::warn!(
+                share_percent = format_args!("{:.0}", share * 100.0),
+                hold_ms = format_args!("{hold_ms:.1}"),
+                frame_ms = format_args!("{frame_ms:.1}"),
+                trips,
+                cooldown_s = cooldown_ms / 1000,
+                "Anti-Lag 2: holds took too much of each frame with frame generation on; paused for the cooldown"
+            );
+        }
+        Verdict::GiveUp { trips, share, hold_ms, frame_ms } => {
+            FG_GAVE_UP.store(true, Relaxed);
+            tracing::warn!(
+                share_percent = format_args!("{:.0}", share * 100.0),
+                hold_ms = format_args!("{hold_ms:.1}"),
+                frame_ms = format_args!("{frame_ms:.1}"),
+                trips,
+                "Anti-Lag 2: holds kept taking too much of each frame with frame generation on; paused during frame generation for the rest of the run"
+            );
+        }
+    }
+}
+
 /// Anti-Lag 2 stays active during frame generation when bound to AMD's FSR FG
 /// swap-chain proxy (`PROXY_BOUND`), or when explicitly forced (`=force`).
-/// On manual FG without a bound proxy, it pauses automatically to prevent the
-/// ~200 ms sleep-clamp feedback loop.
+/// On manual FG without a bound proxy, or while the safety switch holds it
+/// back ([`govern`]: a cooldown, or for the rest of the run), it pauses
+/// automatically to recover FPS.
 fn paired() -> bool {
     match fg_pairing_mode() {
         FgPairing::Off => false,
-        FgPairing::ProxyOnly => PROXY_BOUND.load(Relaxed),
+        FgPairing::ProxyOnly => {
+            PROXY_BOUND.load(Relaxed) && !FG_GAVE_UP.load(Relaxed) && !in_fg_cooldown(now_ms())
+        }
         FgPairing::Force => true,
     }
 }
@@ -243,6 +506,9 @@ pub(crate) fn status() -> (bool, bool, bool, bool, u64) {
     let ask = wanted();
     let driver_ok = ask && api(false).is_some();
     let fg = generating();
+    if !fg {
+        FG_CLAMP_COOLDOWN_UNTIL_MS.store(0, Relaxed);
+    }
     let pair = paired();
     let paused = ask && driver_ok && fg && !pair;
     (ask, driver_ok, paused, fg && pair && GIVEN.load(Relaxed) == MODE_ON, UPDATES.load(Relaxed))
@@ -255,7 +521,14 @@ pub fn frame_start() {
     if !wanted && GIVEN.load(Relaxed) != MODE_ON {
         return;
     }
+    // Tick to tick: the frame time the governor compares the holds with.
+    let tick = now_us();
+    let last = LAST_TICK_US.swap(tick, Relaxed);
+    let frame_us = if last == 0 { 0 } else { tick.saturating_sub(last) };
     let fg = generating();
+    if !fg {
+        FG_CLAMP_COOLDOWN_UNTIL_MS.store(0, Relaxed);
+    }
     let pair = paired();
     let mode = mode_for(wanted, fg, pair);
     {
@@ -291,6 +564,10 @@ pub fn frame_start() {
         let waited_us = t0.elapsed().as_micros() as u64;
         if hr.is_ok() {
             UPDATES.fetch_add(1, Relaxed);
+            // Only while paired with frame generation (`FOOLERY_ANTILAG2_FG=force` is left as asked).
+            if fg_pairing_mode() == FgPairing::ProxyOnly {
+                govern(fg, waited_us, frame_us);
+            }
             record_delay(waited_us, fg);
         } else {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -338,7 +615,7 @@ fn record_delay(waited_us: u64, fg: bool) {
 }
 
 fn running_paired() -> Option<&'static Api> {
-    if crate::xefg::on() {
+    if crate::xefg::paces() {
         return None;
     }
     if GIVEN.load(Relaxed) != MODE_ON || !paired() {
@@ -413,9 +690,107 @@ fn signal_said(api: &Api, flags: u32, what: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        IS_INTERPOLATED_FRAME, MODE_OFF, MODE_ON, SIGNAL_END_OF_FRAME, SIGNAL_FG_FRAME_TYPE,
-        frame_type_flags, mode_for,
+        GOV_BASE_COOLDOWN_MS, GOV_CALM_MS, GOV_DEFAULT_SHARE, GOV_MAX_COOLDOWN_MS, GOV_MAX_TRIPS, GOV_WINDOW_MS, Governor,
+        IS_INTERPOLATED_FRAME, MODE_OFF, MODE_ON, SIGNAL_END_OF_FRAME, SIGNAL_FG_FRAME_TYPE, Verdict, frame_type_flags,
+        mode_for, parse_governor_share,
     };
+
+    /// Feeds `seconds` of ticks of `frame_ms` with holds of `hold_ms` from `start`;
+    /// returns the verdicts that were not `Keep` and the time after the last tick.
+    /// Ends with a tick without frame generation, as Anti-Lag 2 pausing after a
+    /// trip leaves no half window behind.
+    fn feed(g: &mut Governor, fg: bool, hold_ms: f64, frame_ms: f64, start: u64, seconds: u64) -> (Vec<Verdict>, u64) {
+        let mut now = start;
+        let mut out = Vec::new();
+        let step = frame_ms.round().max(1.0) as u64;
+        while now < start + seconds * 1000 {
+            let v = g.note(fg, (hold_ms * 1000.0) as u64, (frame_ms * 1000.0) as u64, now, GOV_DEFAULT_SHARE);
+            if v != Verdict::Keep {
+                out.push(v);
+            }
+            now += step;
+        }
+        assert_eq!(g.note(false, 0, 0, now, GOV_DEFAULT_SHARE), Verdict::Keep);
+        (out, now)
+    }
+
+    #[test]
+    fn governor_trips_on_the_logged_lock_ups() {
+        // Run 161854: 41-45 ms holds of 57 ms frames; run 171202: about 180 ms of 193 ms;
+        // run 154123: 20-30 ms of 55-65 ms.
+        for (hold, frame) in [(43.0, 57.0), (180.0, 193.0), (25.0, 60.0)] {
+            let mut g = Governor::default();
+            let (verdicts, _) = feed(&mut g, true, hold, frame, 1_000, 3);
+            assert!(
+                matches!(verdicts.first(), Some(Verdict::Trip { trips: 1, cooldown_ms, .. }) if *cooldown_ms == GOV_BASE_COOLDOWN_MS),
+                "{hold}/{frame}: {verdicts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn governor_keeps_the_stable_run() {
+        // Run 155655 (FSR Quality): holds under 1 ms of about 30 ms frames.
+        let mut g = Governor::default();
+        let (verdicts, _) = feed(&mut g, true, 0.1, 30.0, 1_000, 60);
+        assert!(verdicts.is_empty(), "{verdicts:?}");
+    }
+
+    #[test]
+    fn governor_ignores_holds_without_frame_generation() {
+        let mut g = Governor::default();
+        let (verdicts, _) = feed(&mut g, false, 40.0, 50.0, 1_000, 10);
+        assert!(verdicts.is_empty());
+    }
+
+    #[test]
+    fn governor_backs_off_then_gives_up() {
+        let mut g = Governor::default();
+        let mut now = 1_000;
+        let mut cooldowns = Vec::new();
+        let mut gave_up = false;
+        for _ in 0..GOV_MAX_TRIPS {
+            let (verdicts, after) = feed(&mut g, true, 45.0, 57.0, now, (GOV_WINDOW_MS / 1000) + 1);
+            now = after;
+            match verdicts.first() {
+                Some(Verdict::Trip { cooldown_ms, .. }) => cooldowns.push(*cooldown_ms),
+                Some(Verdict::GiveUp { .. }) => gave_up = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(cooldowns, vec![15_000, 30_000, 60_000]);
+        assert!(cooldowns.iter().all(|&c| c <= GOV_MAX_COOLDOWN_MS));
+        assert!(gave_up);
+    }
+
+    #[test]
+    fn governor_forgives_a_trip_after_calm() {
+        let mut g = Governor::default();
+        let (verdicts, now) = feed(&mut g, true, 45.0, 57.0, 1_000, 3);
+        assert!(matches!(verdicts.first(), Some(Verdict::Trip { trips: 1, .. })));
+        let (verdicts, now) = feed(&mut g, true, 0.1, 30.0, now, GOV_CALM_MS / 1000 + 1);
+        assert!(verdicts.is_empty());
+        let (verdicts, _) = feed(&mut g, true, 45.0, 57.0, now, 3);
+        assert!(matches!(verdicts.first(), Some(Verdict::Trip { trips: 1, .. })), "{verdicts:?}");
+    }
+
+    #[test]
+    fn governor_skips_ticks_further_apart_than_a_second() {
+        let mut g = Governor::default();
+        for i in 0..20 {
+            assert_eq!(g.note(true, 900_000, 1_500_000, 1_000 + i * 1_500, GOV_DEFAULT_SHARE), Verdict::Keep);
+        }
+    }
+
+    #[test]
+    fn governor_share_parses() {
+        assert_eq!(parse_governor_share(None), Some(GOV_DEFAULT_SHARE));
+        assert_eq!(parse_governor_share(Some("off")), None);
+        assert_eq!(parse_governor_share(Some("0")), None);
+        assert_eq!(parse_governor_share(Some("40")), Some(0.4));
+        assert_eq!(parse_governor_share(Some("40%")), Some(0.4));
+        assert_eq!(parse_governor_share(Some("200")), Some(GOV_DEFAULT_SHARE));
+    }
 
     #[test]
     fn antilag2_yields_to_framegen_unless_paired() {

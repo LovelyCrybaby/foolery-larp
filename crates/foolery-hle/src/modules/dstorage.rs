@@ -36,6 +36,7 @@ use foolery_formats::bcpack::{self, Tables};
 use foolery_gpu::mips::Destination;
 
 mod destinations;
+mod prefetch;
 mod stats;
 mod store;
 
@@ -186,6 +187,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
             file,
             overlapped,
             id,
+            name: Some(name.into()),
         },
     );
     put(out, file)
@@ -424,6 +426,8 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The path as the title opened it (`FOOLERY_DSTORAGE_PREFETCH_MB`'s list).
+    name: Option<Box<str>>,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -495,7 +499,8 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
@@ -513,9 +518,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
 }
 
 /// A queue's requests in the scheduler.
@@ -557,6 +562,10 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+fn default_workers_for(cpus: usize) -> usize {
+    (cpus / 2).clamp(4, 8)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -573,9 +582,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
                     starved: false,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                 }),
                 work: Condvar::new(),
                 finished: Condvar::new(),
@@ -583,7 +592,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let default_workers = default_workers_for(cpus);
         let workers = std::env::var("FOOLERY_DSTORAGE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -613,11 +623,12 @@ impl Scheduler {
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
 /// across runs ([`store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    prefetch::start(dir.clone());
     store::open(dir);
 }
 
-/// Requests waiting for a worker and running, over every queue.
-#[cfg(feature = "diagnostics")]
+/// Requests waiting for a worker and running, over every queue (also the
+/// prefetch's wait, `FOOLERY_DSTORAGE_PREFETCH_MB`).
 fn depth_now() -> (usize, usize) {
     let Some(scheduler) = scheduler() else {
         return (0, 0);
@@ -747,7 +758,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             unsubmitted: Vec::new(),
@@ -1350,6 +1361,11 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let mut done = 0;
     loop {
         if done == out.len() {
+            if prefetch::active()
+                && let Some(name) = state.name.as_deref()
+            {
+                prefetch::on_read(name, request.offset, out.len() as u64);
+            }
             break Ok(());
         }
         let off = request.offset + done as u64;
@@ -1436,6 +1452,14 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn queue_priority_preserves_all_four_console_classes() {
+        let classes = [-1, 0, 1, 2].map(|priority| Lane::new(priority, 8).class);
+        assert_eq!(classes, [0, 1, 2, 3]);
+        assert_eq!(Lane::new(i8::MIN, 8).class, 0);
+        assert_eq!(Lane::new(i8::MAX, 8).class, 3);
+    }
 
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
@@ -1530,5 +1554,14 @@ mod queue_tests {
         assert_eq!(read_overlapped_chunk(shared.0, &mut eof, payload.len() as u64).unwrap(), 0);
         drop(shared);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn default_worker_count_avoids_core_oversubscription() {
+        assert_eq!(default_workers_for(4), 4);
+        assert_eq!(default_workers_for(8), 4);
+        assert_eq!(default_workers_for(12), 6);
+        assert_eq!(default_workers_for(16), 8);
+        assert_eq!(default_workers_for(32), 8);
     }
 }

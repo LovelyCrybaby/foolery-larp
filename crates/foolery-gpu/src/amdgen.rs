@@ -42,6 +42,11 @@ pub(crate) fn set_host(is_amd: bool, generation: Option<AmdGen>) {
     let _ = HOST.set((is_amd, generation));
 }
 
+/// Whether the host device is an AMD Radeon GPU.
+pub fn host_is_amd() -> bool {
+    HOST.get().is_some_and(|&(amd, _)| amd)
+}
+
 /// Whether the host device is an RDNA 4 card (RX 9000): the one generation whose hardware runs
 /// FSR 4's machine-learning upscaler at speed. On RDNA 3 the runtime offers FSR 4 too, on a slower
 /// path that costs more GPU time per frame than FSR 3.1.

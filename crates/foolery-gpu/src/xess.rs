@@ -361,7 +361,8 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         const COMPUTE_READ: u32 = 1 << 2;
         const UNORDERED: u32 = 1 << 1;
         const OUTPUT: usize = 6;
-        let used = [0, 1, 2, OUTPUT];
+        let has_title_reactive = !named[4].is_null() && crate::resource::host_side(named[4]).is_some();
+        let used: &[usize] = if has_title_reactive { &[0, 1, 2, 4, OUTPUT] } else { &[0, 1, 2, OUTPUT] };
         let needs = |i: usize| if i == OUTPUT { UNORDERED } else { COMPUTE_READ };
         let legacy = |s: u32| -> u32 {
             [(UNORDERED, 0x8), (COMPUTE_READ, 0x40), (1 << 3, 0x80), (1 << 4, 0x800), (1 << 5, 0x400), (1 << 8, 0x4), (1 << 9, 0x10)]
@@ -370,7 +371,8 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
                 .fold(0, |a, (_, l)| a | l)
         };
         let moved: Vec<(usize, u32, u32)> = used
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some() && states[i] & needs(i) == 0)
             .map(|i| (i, legacy(states[i]), legacy(needs(i))))
             .collect();
@@ -385,12 +387,30 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
         ];
         let mut result = None;
         if host.iter().all(Option::is_some) {
+            let title_reactive = if has_title_reactive { crate::dlss::input_resource(list, named[4]) } else { None };
+            let reactive_hold = if crate::fgcar::vehicle_reactive_on() {
+                let vectors_size = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
+                crate::fgcar::reactive::record(
+                    &list.list,
+                    &crate::fgcar::reactive::Inputs {
+                        depth: host[1].expect("required depth"),
+                        vectors: host[2].expect("required motion vectors"),
+                        title_reactive,
+                        render,
+                        vectors_size,
+                        vectors_scale: scale,
+                        reset,
+                    },
+                )
+            } else {
+                None
+            };
             let params = ExecuteParams {
                 color: raw(host[0]),
                 velocity: raw(host[2]),
                 depth: raw(host[1]),
                 exposure: std::ptr::null_mut(),
-                responsive: std::ptr::null_mut(),
+                responsive: reactive_hold.as_ref().map_or(std::ptr::null_mut(), |r| r.reactive.as_raw()),
                 output: raw(host[3]),
                 jitter,
                 exposure_scale: 1.0,
@@ -403,6 +423,9 @@ pub(crate) fn dispatch(ctx: &Context, desc: *const u8, title_list: This) -> u32 
             let handle = *runtime.handle.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: a made context, an open host list and live host resources.
             result = Some(unsafe { (api.execute)(handle, list.list.as_raw(), &params) });
+            if let Some(rec) = reactive_hold {
+                list.hold(Box::new(rec));
+            }
         } else {
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {

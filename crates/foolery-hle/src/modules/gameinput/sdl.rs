@@ -214,9 +214,18 @@ struct Snapshot {
     changes: u32,
 }
 
+/// Whether SDL's gamepad name identifies a PlayStation controller (DualSense / DualShock).
+pub(super) fn is_playstation_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["dualsense", "dualshock", "playstation", "ps5", "ps4", "sony"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// Between the thread and the source.
 struct Shared {
     pads: Mutex<[Option<Snapshot>; PADS]>,
+    kinds: Mutex<[Option<super::PadKind>; PADS]>,
     /// The motor speeds the title asked for last per slot (low, high) that
     /// the thread has not sent yet.
     rumble: Mutex<[Option<(u16, u16)>; PADS]>,
@@ -238,6 +247,10 @@ impl Source for Sdl {
         Some(pad.state)
     }
 
+    fn pad_kinds(&self) -> [Option<super::PadKind>; PADS] {
+        *lock(&self.shared.kinds)
+    }
+
     fn keys(&mut self) -> Vec<KeyState> {
         host::keys()
     }
@@ -254,6 +267,7 @@ impl Source for Sdl {
 pub(super) fn start() -> Result<Box<dyn Source>, String> {
     let shared = Arc::new(Shared {
         pads: Mutex::new([None; PADS]),
+        kinds: Mutex::new([None; PADS]),
         rumble: Mutex::new([None; PADS]),
     });
     // Unbuffered: a thread that starts after the wait gave up finds no one
@@ -449,6 +463,7 @@ impl Thread<'_> {
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            lock(&self.shared.kinds)[slot] = None;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -472,6 +487,11 @@ impl Thread<'_> {
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
+            let kind = if is_playstation_name(&name) {
+                super::PadKind::PlayStation
+            } else {
+                super::PadKind::Xbox
+            };
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -481,6 +501,7 @@ impl Thread<'_> {
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
+            lock(&self.shared.kinds)[slot] = Some(kind);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
                 down: raw.down(),
@@ -575,5 +596,21 @@ fn pump() {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_playstation_name;
+
+    #[test]
+    fn recognizes_playstation_controller_names() {
+        assert!(is_playstation_name("DualSense Wireless Controller"));
+        assert!(is_playstation_name("DualSense Edge Wireless Controller"));
+        assert!(is_playstation_name("PS5 Controller"));
+        assert!(is_playstation_name("DualShock 4"));
+        assert!(is_playstation_name("Sony Interactive Entertainment Controller"));
+        assert!(!is_playstation_name("Xbox Wireless Controller"));
+        assert!(!is_playstation_name("Controller (XBOX 360 For Windows)"));
     }
 }

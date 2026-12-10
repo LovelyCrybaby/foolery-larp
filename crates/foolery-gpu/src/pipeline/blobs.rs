@@ -62,6 +62,12 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
+/// The folder of this device's blobs, once it is known: what is kept by
+/// adapter, driver and capture mode beside them lies there (`super::used`).
+pub(crate) fn scoped() -> Option<PathBuf> {
+    entries()
+}
+
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
 /// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
@@ -728,7 +734,14 @@ pub(crate) fn save_soon() {
     static LAST: AtomicU64 = AtomicU64::new(0);
     static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
-    if now < LAST.load(Relaxed) + 20_000 {
+    let last = LAST.load(Relaxed);
+    if last == 0 {
+        // Save the initial startup batch once 5 s have elapsed instead of
+        // waiting a full 20 s, so an early Alt+F4 still leaves a catalog.
+        if now < 5_000 {
+            return;
+        }
+    } else if now < last + 20_000 {
         return;
     }
     let written = COUNTS.written.load(Relaxed);

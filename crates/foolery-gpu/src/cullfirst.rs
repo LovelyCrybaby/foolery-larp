@@ -53,6 +53,9 @@ pub(crate) fn in_chain(name: &str) -> bool {
         || has("BatchCSCull")
         || has("BatchNoCull")
         || has("CullMaskPass")
+        || has("EmissivesCulling")
+        || has("WindowEmissive")
+        || has("Tiled_LocalLights")
         || n == "CS_Visibility"
 }
 
@@ -60,6 +63,28 @@ pub(crate) fn in_chain(name: &str) -> bool {
 /// (compute and pixel programs only, as DILIH).
 pub(crate) fn of_container(stage: &str, container: &[u8]) -> bool {
     matches!(stage, "compute" | "pixel") && program_name(container).is_some_and(in_chain)
+}
+
+/// Whether a program draws the title's shadows, by its name (`CS_`/`MS_`/`VS_`/`PS_` programs of
+/// cascaded, cached, local and tiled shadows): its pipeline is waited for, never skipped while it is made
+/// ([`shadow_wait`]).
+pub(crate) fn shadow_container(container: &[u8]) -> bool {
+    program_name(container).is_some_and(|n| n.contains("Shadow"))
+}
+
+/// `FOOLERY_SHADOW_WAIT` (on; `=0` off): a draw of the title's shadows whose pipeline is still being made
+/// waits for it instead of being skipped (`FOOLERY_COMPILE_ASYNC`). The far shadow cascades are drawn once
+/// and kept: a caster skipped there stayed missing until the cascade was drawn again, so the shadows
+/// came and went from frame to frame (an RX 7900 XT, whose driver made 6,000 mesh pipelines in play at
+/// 133 ms each; 209 draws dropped, among them `MS_VS_CascadeShadows_draw`).
+pub(crate) fn shadow_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        // On unless `0` or `off` (frontier's `switch_on`).
+        let on = !std::env::var("FOOLERY_SHADOW_WAIT").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+        tracing::info!(on, "pipelines: shadow draws wait for their pipeline, never skipped while it is made (FOOLERY_SHADOW_WAIT)");
+        on
+    })
 }
 
 /// `FOOLERY_CULL_FIRST` (on; `=0` off).
@@ -100,6 +125,8 @@ mod tests {
             "CS_Tree_BatchCull",
             "CS_Visibility",
             "CS_CullMaskPass",
+            "CS_DistanceWindowEmissivesCulling",
+            "TV_Tiled_LocalLights_0123abcd",
         ] {
             assert!(in_chain(n), "{n}");
         }

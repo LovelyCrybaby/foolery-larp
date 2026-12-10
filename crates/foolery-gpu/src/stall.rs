@@ -153,6 +153,8 @@ pub(crate) struct Noted {
     /// The profiler's zone of it (`foolery_tracy`).
     #[allow(dead_code)]
     zone: foolery_tracy::Zone,
+    /// With the hitch line on (`FOOLERY_HITCH_MS`): its counter of this wait and when it began.
+    timed: Option<(crate::hitch::K, std::time::Instant)>,
 }
 
 /// The profiler's zone of `what`.
@@ -179,6 +181,9 @@ fn zone(what: Doing) -> foolery_tracy::Zone {
 
 impl Drop for Noted {
     fn drop(&mut self) {
+        if let Some((k, since)) = self.timed {
+            crate::hitch::add(k, since.elapsed().as_micros() as u64);
+        }
         if let (Some((what, arg, since)), Some(s)) = (self.before, slot()) {
             s.what.store(what, Relaxed);
             s.arg.store(arg, Relaxed);
@@ -192,8 +197,13 @@ impl Drop for Noted {
 /// line, the time from [`COARSE`].
 pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     let zone = zone(what);
+    let timed = if crate::hitch::on() {
+        crate::hitch::wait_counter(what).map(|k| (k, std::time::Instant::now()))
+    } else {
+        None
+    };
     let Some(s) = slot() else {
-        return Noted { before: None, zone };
+        return Noted { before: None, zone, timed };
     };
     #[cfg(feature = "diagnostics")]
     s.counts[0].store(s.counts[0].load(Relaxed) + 1, Relaxed);
@@ -201,7 +211,7 @@ pub(crate) fn doing(what: Doing, arg: u64) -> Noted {
     s.arg.store(arg, Relaxed);
     s.since.store(coarse(), Relaxed);
     s.what.store(what as u32, Relaxed);
-    Noted { before: Some(before), zone }
+    Noted { before: Some(before), zone, timed }
 }
 
 /// Diagnostics: notes made ([`doing`]) and locks taken ([`took`]) since
@@ -278,6 +288,12 @@ pub(crate) fn start() {
             }
         });
     });
+}
+
+/// The stack printer [`stacks_with`] kept, for `crate::hitch`'s stacks of a
+/// slow frame (`FOOLERY_HITCH_STACKS_MS`).
+pub(crate) fn stack_printer() -> Option<fn()> {
+    STACKS.get().copied()
 }
 
 /// What prints every thread's stack (`foolery_loader::dump_stacks`,
@@ -394,4 +410,37 @@ pub(crate) fn say(why: &str) {
     for line in lines.iter().chain(&queues) {
         tracing::warn!("  stall: {line}");
     }
+}
+
+/// End-of-run summary lines of this crate (ported from larp RC2, `stall.rs`):
+/// run once at the C runtime's exit, each under `catch_unwind`.
+static EXIT_FNS: std::sync::Mutex<Vec<fn()>> = std::sync::Mutex::new(Vec::new());
+
+/// Adds `f` to the end-of-run summaries; callers add theirs once.
+pub(crate) fn on_exit(f: fn()) {
+    static REGISTERED: std::sync::Once = std::sync::Once::new();
+    EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).push(f);
+    REGISTERED.call_once(|| {
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        // SAFETY: registers a plain function with the C runtime.
+        unsafe { atexit(at_crt_exit) };
+    });
+}
+
+/// Every end-of-run summary of this crate ([`on_exit`]), once a run.
+pub fn exit_summaries() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let fns = EXIT_FNS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in fns {
+        let _ = std::panic::catch_unwind(f);
+    }
+}
+
+extern "C" fn at_crt_exit() {
+    let _ = std::panic::catch_unwind(exit_summaries);
 }

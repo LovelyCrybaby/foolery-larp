@@ -66,6 +66,9 @@ pub(crate) struct Shader {
     quad: OnceLock<Option<Translated>>,
     /// Part of the title's culling chain (`crate::cullfirst`).
     pub(crate) cull: bool,
+    /// Draws the title's shadows, by its name (`crate::cullfirst::shadow_container`): never
+    /// skipped while its pipeline is made (`FOOLERY_SHADOW_WAIT`).
+    pub(crate) shadow: bool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -115,6 +118,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 cull: crate::cullfirst::of_container(stage, bytes),
+                shadow: crate::cullfirst::shadow_container(bytes),
             })
         })
         .clone()
@@ -387,6 +391,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         translated,
         quad: OnceLock::new(),
         cull: first.cull,
+        shadow: first.shadow,
     }))
 }
 
@@ -614,6 +619,12 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
 /// Host pipelines queued and not made yet.
 pub(crate) fn making() -> u64 {
     make::waiting()
+}
+
+/// For the memory line: host pipelines kept resident since the start
+/// (graphics, compute) and those made only for their blob and released.
+pub(crate) fn kept_counts() -> [u64; 3] {
+    make::kept_counts()
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the
@@ -934,7 +945,8 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 mod created;
 pub(crate) mod host;
-mod make;
+pub(crate) mod make;
+mod used;
 
 /// Has the blobs' writer append to the lists of the title's creations
 /// (`blobs::save_soon`); called by the host's sweep.
@@ -1021,8 +1033,11 @@ pub fn precompile() -> Result<u64, String> {
     precompile_with_mode(false)
 }
 
-/// At the end of a run: the queued blobs written and the creation lists saved.
+/// At the end of a run: save discovered creation lists first (so an early close
+/// never loses the catalog behind blob queue flushing), flush queued blobs,
+/// and flush any final list entries.
 pub fn save_pipeline_cache() {
+    blobs::save_created();
     blobs::end();
     blobs::save_created();
 }

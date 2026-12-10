@@ -124,6 +124,9 @@ fn swaps() -> &'static HashMap<u32, u32> {
 
 /// The icon to show for `asked` where the player is now; logged once per icon, context and way.
 fn swapped(asked: u32, way: &'static str) -> u32 {
+    if !crate::modules::gameinput::key_prompts_active() {
+        return asked;
+    }
     let context = context();
     let shown = match context {
         Context::Driving => swaps().get(&asked).copied().unwrap_or(asked),

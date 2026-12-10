@@ -26,6 +26,10 @@ fn main() {
         build.define("NDEBUG", None);
     }
     build.compile("foolery_d3d12ma");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        // MinGW: IID_IUnknown and the other base GUIDs the C++ side names.
+        println!("cargo:rustc-link-lib=uuid");
+    }
 }
 
 fn dxc() -> PathBuf {

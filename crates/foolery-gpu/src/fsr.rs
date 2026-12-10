@@ -24,7 +24,7 @@
 //! it is handed.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -161,6 +161,30 @@ pub fn ready() -> bool {
 /// The version the last context made runs, as the runtime names it.
 static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 
+/// Runtime override for `FOOLERY_FSR_VERSION`: `0` env, `1` auto, `2` 3.1, `3` 4.
+static VERSION_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Sets the FSR upscaler version override (`None` = env, `Some(1)` = auto,
+/// `Some(2)` = 3.1, `Some(3)` = 4). Clears any cached context and requests a
+/// live frame reset only if an FSR runtime has already been created.
+pub fn set_version_override(mode: Option<u8>) {
+    let val = mode.unwrap_or(0);
+    if VERSION_OVERRIDE.swap(val, Relaxed) != val {
+        let had_cache = CACHED_RUNTIME
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .is_some();
+        let was_running = RUNNING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        if had_cache || was_running {
+            crate::dlss::request_frame_reset();
+        }
+    }
+}
+
 /// The FSR version that answers: the one the last context made runs, else
 /// the newest the runtime offers (the one it picks).
 pub fn version() -> Option<String> {
@@ -178,6 +202,7 @@ struct Runtime {
     max_render: [u32; 2],
     max_upscale: [u32; 2],
     title_version: Option<u32>,
+    asked_version: u8,
     /// Force `reset = 1` on the first dispatch after adopting from cache.
     reset_next: AtomicBool,
     /// One caller at a time (`crate::ffx::Api`).
@@ -331,6 +356,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     // Reuse a cached runtime when the title recreates an identical context on
     // frame reset; drop any mismatched cached runtime before creating a new
     // one to avoid 2x peak VRAM overlap.
+    let override_mode = VERSION_OVERRIDE.load(Relaxed);
     {
         let mut cache = CACHED_RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rt) = cache.take() {
@@ -338,6 +364,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
                 && rt.max_render == title.max_render
                 && rt.max_upscale == title.max_upscale
                 && rt.title_version == version
+                && rt.asked_version == override_mode
             {
                 return (Context { runtime: Some(rt) }, ffx::OK);
             }
@@ -347,7 +374,12 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     let available = ffx::versions(ffx::CREATE_UPSCALE);
-    let requested = std::env::var("FOOLERY_FSR_VERSION").ok();
+    let requested = match override_mode {
+        1 => Some("auto".to_owned()),
+        2 => Some("3.1".to_owned()),
+        3 => Some("4".to_owned()),
+        _ => std::env::var("FOOLERY_FSR_VERSION").ok(),
+    };
     let mut override_desc =
         pick_upscale_version(requested.as_deref(), &available, crate::amdgen::host_is_rdna4()).map(|pick| {
             match pick.why {
@@ -424,6 +456,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
                 max_render: title.max_render,
                 max_upscale: title.max_upscale,
                 title_version: version,
+                asked_version: override_mode,
                 reset_next: AtomicBool::new(false),
                 context: Mutex::new(context),
             })),
@@ -553,10 +586,37 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             if !d.vectors_scale[1].is_finite() || d.vectors_scale[1] == 0.0 {
                 d.vectors_scale[1] = 1.0;
             }
+            let reactive_hold = if crate::fgcar::vehicle_reactive_on() {
+                let vectors_size = if ctx_flags & DISPLAY_RESOLUTION_MV != 0 {
+                    title.upscale
+                } else {
+                    title.render
+                };
+                crate::fgcar::reactive::record(
+                    &list.list,
+                    &crate::fgcar::reactive::Inputs {
+                        depth: host[1].expect("required depth"),
+                        vectors: host[2].expect("required motion vectors"),
+                        title_reactive: host[4],
+                        render: title.render,
+                        vectors_size,
+                        vectors_scale: d.vectors_scale,
+                        reset: d.reset != 0,
+                    },
+                )
+            } else {
+                None
+            };
+            if let Some(ref rec) = reactive_hold {
+                d.resources[4] = ffx::resource(&rec.reactive, ffx::STATE_COMPUTE_READ);
+            }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            if let Some(rec) = reactive_hold {
+                list.hold(Box::new(rec));
+            }
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -673,5 +733,13 @@ mod tests {
         assert_eq!(parse_pre_exposure(Some("NaN")), None);
         assert_eq!(parse_pre_exposure(Some("inf")), None);
         assert_eq!(parse_pre_exposure(Some("invalid")), None);
+    }
+
+    #[test]
+    fn set_version_override_before_runtime_does_not_arm_reset() {
+        super::set_version_override(Some(3));
+        assert!(!crate::dlss::has_pending_frame_reset());
+        super::set_version_override(None);
+        assert!(!crate::dlss::has_pending_frame_reset());
     }
 }

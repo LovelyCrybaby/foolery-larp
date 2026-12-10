@@ -49,7 +49,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -57,11 +57,143 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
-/// committed, as before).
+/// committed, as before). Keeping 128 MiB heaps avoids extra `CreateHeap` calls
+/// and keeps buffers up to 32 MiB placed rather than falling back to committed
+/// allocations.
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+
+fn heap_desc(kind: Kind) -> D3D12_HEAP_DESC {
+    D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: match kind {
+            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    }
+}
+
+struct AheadState {
+    device: Option<ID3D12Device>,
+    heaps: [Option<ID3D12Heap>; 4],
+    want: [bool; 4],
+    in_flight: [bool; 4],
+}
+
+// SAFETY: D3D12 devices and heaps are free-threaded COM objects.
+unsafe impl Send for AheadState {}
+
+static AHEAD_STATE: Mutex<AheadState> = Mutex::new(AheadState {
+    device: None,
+    heaps: [None, None, None, None],
+    want: [false, false, false, false],
+    in_flight: [false, false, false, false],
+});
+static AHEAD_WAKE: Condvar = Condvar::new();
+static AHEAD_WORKER: OnceLock<()> = OnceLock::new();
+
+fn should_prewarm(kind: Kind) -> bool {
+    matches!(kind, Kind::Card | Kind::Upload)
+}
+
+fn card_budget_allows_ahead() -> bool {
+    const AHEAD_VRAM_MARGIN: u64 = 256 << 20;
+    const AHEAD_MIN_FREE_RAM: u64 = 1536 << 20;
+    crate::host::available_physical_ram().is_none_or(|p| p >= AHEAD_MIN_FREE_RAM)
+        && crate::cardmem::figures()
+            .is_none_or(|f| f.used + f.reserve() + HEAP + AHEAD_VRAM_MARGIN < f.target())
+}
+
+fn spawn_ahead_worker() {
+    AHEAD_WORKER.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("thanos-heap-ahead".into())
+            .spawn(|| {
+                use windows_sys::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                };
+                // SAFETY: current pseudo-thread handle and a valid priority constant.
+                unsafe {
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                loop {
+                    let next = {
+                        let mut guard = AHEAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let pick = [Kind::Upload, Kind::Card].into_iter().find(|&kind| {
+                                let i = kind as usize;
+                                guard.want[i] && guard.heaps[i].is_none() && !guard.in_flight[i]
+                            });
+                            if let (Some(kind), Some(dev)) = (pick, guard.device.clone()) {
+                                guard.in_flight[kind as usize] = true;
+                                break (kind, dev);
+                            }
+                            guard = AHEAD_WAKE.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let (kind, dev) = next;
+                    if kind == Kind::Card && !card_budget_allows_ahead() {
+                        let mut guard = AHEAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.in_flight[kind as usize] = false;
+                        guard.want[kind as usize] = false;
+                        continue;
+                    }
+                    let desc = heap_desc(kind);
+                    let mut created: Option<ID3D12Heap> = None;
+                    // SAFETY: valid device and heap descriptor, created with no lock held.
+                    let hr = unsafe { dev.CreateHeap(&desc, &mut created) };
+                    let mut guard = AHEAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.in_flight[kind as usize] = false;
+                    if let Some(heap) = hr.ok().and(created) {
+                        if guard.heaps[kind as usize].is_none() {
+                            guard.heaps[kind as usize] = Some(heap);
+                        }
+                    } else {
+                        guard.want[kind as usize] = false;
+                    }
+                }
+            });
+    });
+}
+
+fn take_ahead_or_notify(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
+    if !crate::perf_flags::opt_heap_ahead() || !should_prewarm(kind) {
+        return None;
+    }
+    spawn_ahead_worker();
+    let mut guard = AHEAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.device.is_none() {
+        guard.device = Some(device.clone());
+    }
+    guard.want[kind as usize] = true;
+    let ready = guard.heaps[kind as usize].take();
+    AHEAD_WAKE.notify_one();
+    ready
+}
+
+fn notify_ahead(device: &ID3D12Device, kind: Kind) {
+    if !crate::perf_flags::opt_heap_ahead() || !should_prewarm(kind) {
+        return;
+    }
+    spawn_ahead_worker();
+    let mut guard = AHEAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.device.is_none() {
+        guard.device = Some(device.clone());
+    }
+    guard.want[kind as usize] = true;
+    AHEAD_WAKE.notify_one();
+}
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -166,33 +298,24 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
+    let heap = if let Some(ready) = take_ahead_or_notify(device, kind) {
+        ready
+    } else {
+        let desc = heap_desc(kind);
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation.
+        let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+        let Some(heap) = made.ok().and(heap) else {
+            let mut pools = pools();
+            let pool = &mut pools[kind as usize];
+            if !pool.refused {
+                pool.refused = true;
+                tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            }
+            return None;
+        };
+        notify_ahead(device, kind);
+        heap
     };
     crate::made::at("heap of placed buffers", HEAP);
     crate::hostmem::heap_of_pieces(kind.place(), HEAP);
@@ -247,10 +370,9 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let tight_card = kind == Kind::Card as usize
-            && crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && (tight_card || other_empty()) {
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty)
+            && pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty))
+        {
             pool.heaps[heap].take()
         } else {
             None
@@ -262,6 +384,14 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         crate::hostmem::heap_of_pieces_gone(place, HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+    if crate::perf_flags::opt_heap_ahead() && kind == Kind::Card as usize && !card_budget_allows_ahead() {
+        let spare = {
+            let mut guard = AHEAD_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            guard.want[Kind::Card as usize] = false;
+            guard.heaps[Kind::Card as usize].take()
+        };
+        drop(spare);
     }
 }
 
@@ -463,4 +593,26 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_card_and_upload_heaps_are_prewarmed() {
+        assert!(should_prewarm(Kind::Card));
+        assert!(should_prewarm(Kind::Upload));
+        assert!(!should_prewarm(Kind::ReadBack));
+        assert!(!should_prewarm(Kind::Shared));
+    }
+
+    #[test]
+    fn heap_desc_uses_128mib_buffers_only() {
+        for kind in [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            let desc = heap_desc(kind);
+            assert_eq!(desc.SizeInBytes, HEAP);
+            assert_eq!(desc.Flags, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+        }
+    }
 }

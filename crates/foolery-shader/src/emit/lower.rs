@@ -155,7 +155,10 @@ const GS_ALLOC_REQ: u16 = 9;
 fn mesh_counts_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
+        // `FOOLERY_MESH_EXACT=1` (`THANOS_MESH_EXACT`, larp 1.3.0's name for the same switch) asks
+        // for it too.
         std::env::var("FOOLERY_MESH_COUNTS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("exact"))
+            || std::env::var("FOOLERY_MESH_EXACT").is_ok_and(|v| v.trim() == "1")
     })
 }
 

@@ -41,7 +41,7 @@
 //! a copy whether drawn or not; the record write is the narrower signal).
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
@@ -106,22 +106,23 @@ fn lead_ms() -> u64 {
 }
 fn frame_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("FOOLERY_BUFFER_AHEAD_FRAME_MB", 16))
+    *V.get_or_init(|| env_u64("FOOLERY_BUFFER_AHEAD_FRAME_MB", 32))
 }
 fn frame_n() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("FOOLERY_BUFFER_AHEAD_FRAME_N", 16))
+    *V.get_or_init(|| env_u64("FOOLERY_BUFFER_AHEAD_FRAME_N", 48))
 }
 fn idle_mb() -> u64 {
     static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| env_u64("FOOLERY_BUFFER_AHEAD_IDLE_MB", 24))
+    *V.get_or_init(|| env_u64("FOOLERY_BUFFER_AHEAD_IDLE_MB", 48))
 }
 
 /// A range seen again after this long is handed over again (its copy may
 /// have been let go, or the memory given to another buffer).
 const REHAND_MS: u64 = 2_000;
-/// Ranges noted at most (the note is cleared when over: counted).
-const MOST_NOTED: usize = 32_768;
+/// Ranges noted per shard before recycling (32 shards = 32,768 total).
+const NOTED_SHARDS: usize = 32;
+const MOST_NOTED_PER_SHARD: usize = 1_024;
 /// Hand-overs queued at most (more are dropped: counted).
 const MOST_QUEUED: usize = 4_096;
 /// A copy made ahead and not drawn this many frames is counted never drawn.
@@ -192,7 +193,13 @@ struct Note {
     state: State,
 }
 
-static NOTED: Mutex<BTreeMap<u64, Note>> = Mutex::new(BTreeMap::new());
+static NOTED: [Mutex<Option<crate::host::FastMap<u64, Note>>>; NOTED_SHARDS] =
+    [const { Mutex::new(None) }; NOTED_SHARDS];
+
+#[inline]
+fn noted_shard(address: u64) -> &'static Mutex<Option<crate::host::FastMap<u64, Note>>> {
+    &NOTED[((address >> 6) as usize) & (NOTED_SHARDS - 1)]
+}
 
 /// A copy made ahead, until drawn or aged.
 struct Ahead {
@@ -238,14 +245,15 @@ pub(crate) fn written(address: u64, len: u64) {
     }
     let now = Instant::now();
     {
-        let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = noted_shard(address).lock().unwrap_or_else(|e| e.into_inner());
+        let noted = guard.get_or_insert_with(Default::default);
         if let Some(n) = noted.get(&address)
             && n.end == address + len
             && now.saturating_duration_since(n.first).as_millis() < u128::from(REHAND_MS)
         {
             return;
         }
-        if noted.len() >= MOST_NOTED {
+        if noted.len() >= MOST_NOTED_PER_SHARD {
             noted.clear();
             add(C::NotedCleared, 1);
         }
@@ -257,18 +265,25 @@ pub(crate) fn written(address: u64, len: u64) {
         return;
     }
     start_worker();
-    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if q.len() >= MOST_QUEUED {
-        add(C::QueueDrops, 1);
-        return;
+    let wake = {
+        let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= MOST_QUEUED {
+            add(C::QueueDrops, 1);
+            return;
+        }
+        let was_empty = q.is_empty();
+        q.push_back((address, len));
+        was_empty
+    };
+    if wake {
+        WAKE.notify_one();
     }
-    q.push_back((address, len));
-    drop(q);
-    WAKE.notify_one();
 }
 
 fn set_state(address: u64, state: State) {
-    if let Some(n) = NOTED.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&address) {
+    if let Some(map) = noted_shard(address).lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+        && let Some(n) = map.get_mut(&address)
+    {
         n.state = state;
     }
 }
@@ -398,13 +413,27 @@ pub(crate) fn fetch_end(began: Option<Instant>, address: u64, len: u64, copy: us
     }
     add(C::SlowFetch, 1);
     add(C::SlowFetchNs, ns);
-    let noted = NOTED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .range(..=address)
-        .next_back()
-        .filter(|(_, n)| n.end > address)
-        .map(|(&start, n)| (start, n.end, n.first, n.state));
+    let exact = {
+        let guard = noted_shard(address).lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|m| m.get(&address))
+            .filter(|n| n.end > address)
+            .map(|n| (address, n.end, n.first, n.state))
+    };
+    let noted = exact.or_else(|| {
+        let mut best: Option<(u64, u64, Instant, State)> = None;
+        for shard in &NOTED {
+            if let Some(map) = shard.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                for (&start, n) in map {
+                    if start <= address && n.end > address && best.is_none_or(|b| start > b.0) {
+                        best = Some((start, n.end, n.first, n.state));
+                    }
+                }
+            }
+        }
+        best
+    });
     let Some((start, end, first, state)) = noted else {
         LEAD[0].fetch_add(1, Relaxed);
         add(C::SlowNotHanded, 1);
@@ -511,4 +540,26 @@ fn line(exit: bool) {
         g(C::SlowNotHanded),
         g(C::WorkerUnderLock),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_fetch_shard_fallback_does_not_deadlock() {
+        let addr = 0x1_0000_0000u64;
+        {
+            let mut g = noted_shard(addr).lock().unwrap();
+            g.get_or_insert_with(Default::default).insert(
+                addr,
+                Note { end: addr + 0x1000, first: Instant::now(), state: State::Queued },
+            );
+        }
+        let began = Instant::now() - Duration::from_millis(5);
+        // Sub-range inside `[addr, addr + 0x1000)` misses exact key and falls back to all shards,
+        // while an unmapped miss triggers the full `&NOTED` scan including its own shard.
+        fetch_end(Some(began), addr + 0x100, 0x100, 0);
+        fetch_end(Some(began), 0x2_0000_0000u64, 0x100, 0);
+    }
 }

@@ -54,13 +54,17 @@ const DISPLAY_PRIORITY: &[&str] = &[
     "borderless",
     "upscaler",
     "upscaler_mode",
+    "fsr_version",
     "upscaler_sharpening",
     "texture_detail",
     "texture_streaming_quality",
+    "anisotropy",
     "manual_mip_bias",
     "global_illumination_quality",
     "rt_directional_shadows",
     "rt_dynamic_shadows",
+    "vignette",
+    "depth_of_field",
     "motion_blur",
     "first_person",
     "exposure",
@@ -73,7 +77,11 @@ const PERF_PRIORITY: &[&str] = &[
     "frame_rate",
     "frame_generation",
     "frame_generator",
+    "fsr_fg_version",
     "reflex",
+    "swap_buffers",
+    "even_pacing",
+    "close_recover",
     "lod_scale",
     "grass_lod",
     "small_cull_threshold",
@@ -300,6 +308,46 @@ pub fn reset_test_thread() {
             std::thread::sleep(Duration::from_secs(2));
         }
     });
+}
+
+/// The title's frame reset (the renderer's resources made again), the way an F10 change of a restart-list option
+/// asks for it: "taa" toggled and put back 2 s later. Ported from larp RC2 (from jaxe, GPL-3.0-or-later), whose
+/// testers found it cures the flickering shadows and lights some starts have after a loading screen. On its own
+/// thread; a second ask while one runs is dropped.
+pub fn reset_frame(why: &'static str) {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static REST: AtomicUsize = AtomicUsize::new(usize::MAX);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("foolery frame reset".into()).spawn(move || {
+        for step in 0..2 {
+            {
+                let mut g = state();
+                let Some(s) = g.as_mut() else { break };
+                let Some(o) = s.opts.iter().position(|o| o.def.key == "taa") else { break };
+                let n = s.opts[o].def.choices.len();
+                if n == 0 {
+                    break;
+                }
+                if step == 0 {
+                    let now = s.opts[o].wanted;
+                    REST.store(now.unwrap_or(usize::MAX), Ordering::Relaxed);
+                    tracing::info!(why, "settings: frame reset asked (taa toggled and put back)");
+                    change(s, o, Some(now.map_or(0, |i| (i + 1) % n)));
+                } else {
+                    let back = REST.load(Ordering::Relaxed);
+                    change(s, o, if back == usize::MAX { None } else { Some(back) });
+                }
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+        RUNNING.store(false, Ordering::Release);
+    });
+    if spawned.is_err() {
+        RUNNING.store(false, Ordering::Release);
+    }
 }
 
 pub fn ask_quit() {
@@ -595,6 +643,10 @@ fn act_on(s: &mut State, act: u32) {
                 let branded = var.replace("FOOLERY_", "THANOS_");
                 s.menu.note = Some(foolery_core::i18n::format("menu.note.fixed_by_env", &[&branded]));
             }
+            // Upscaler, its quality preset and the FSR version: launcher only (`super::launch_only`).
+            None if super::launch_only(s.opts[o].def) => {
+                s.menu.note = Some(foolery_core::i18n::text("menu.note.launch_only").to_owned());
+            }
             None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
     } else if act & BACK != 0 {
@@ -607,7 +659,8 @@ fn act_on(s: &mut State, act: u32) {
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
         ControlRow::Enabled | ControlRow::InvertY | ControlRow::MenuMouse | ControlRow::Quit => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::Prompts | ControlRow::ResetDefaults => 3,
+        ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
+        ControlRow::Prompts => 4,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -792,6 +845,16 @@ fn act_on_controls(s: &mut State, act: u32) {
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 fn change(s: &mut State, o: usize, to: Pick) {
+    // Never changed while the title runs, nor written to the file from here: the
+    // launcher writes these at every start (`super::launch_only`).
+    if super::launch_only(s.opts[o].def) {
+        s.menu.note = Some(foolery_core::i18n::text("menu.note.launch_only").to_owned());
+        tracing::info!(
+            key = s.opts[o].def.key,
+            "settings: menu change refused, the upscaler, its quality preset and the FSR version are set in the launcher before launch"
+        );
+        return;
+    }
     let opt = &mut s.opts[o];
     if opt.wanted == to {
         return;
@@ -834,6 +897,30 @@ fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    if let Some(note) = antilag_fg_note(s, def.key) {
+        s.menu.note = Some(note);
+    }
+}
+
+/// After a change of low latency or frame generation on an AMD card: when
+/// Anti-Lag 2 (`reflex` on or boost) and FSR or DLSS frame generation are now
+/// both on, the note says what the pair costs. Frame generation keeps a frame
+/// in flight, the submitting thread then puts its memory sweep off, and with
+/// Anti-Lag 2 holding each frame on top the logs showed cleanup slowed to one
+/// pass in about 30 s and FPS lock-ups. XeSS frame generation brings its own
+/// latency library (XeLL), for which Anti-Lag 2 pauses: no note.
+fn antilag_fg_note(s: &State, key: &str) -> Option<String> {
+    if !matches!(key, "reflex" | "frame_generation" | "frame_generator") || !foolery_gpu::host_is_amd() {
+        return None;
+    }
+    let chosen = |k: &str| -> Option<&'static str> {
+        let opt = s.opts.iter().find(|o| o.def.key == k)?;
+        opt.wanted.map(|i| opt.def.choices[i].text)
+    };
+    let low_latency = matches!(chosen("reflex"), Some("on" | "boost"));
+    let generating = !matches!(chosen("frame_generation"), None | Some("off"));
+    let xess = chosen("frame_generator") == Some("xess");
+    (low_latency && generating && !xess).then(|| foolery_core::i18n::text("menu.note.antilag_fg").to_owned())
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
@@ -900,6 +987,16 @@ fn row(band: Band, spans: Vec<Span>) -> Row {
 
 fn rule() -> Row {
     row(Band::Rule, Vec::new())
+}
+
+/// The "when" column of option `opt`: "launcher" for an option set before
+/// launch only (`super::launch_only`), else when a change takes effect.
+fn when_column(opt: &super::Opt, live: bool) -> (&'static str, Tone) {
+    if super::launch_only(opt.def) {
+        (foolery_core::i18n::text("menu.when.launcher"), Tone::Fixed)
+    } else {
+        when_text(opt.when(live))
+    }
 }
 
 fn when_text(when: When) -> (&'static str, Tone) {
@@ -1133,7 +1230,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
             "Button prompts",
             b.prompts.as_str().to_owned(),
             "next start",
-            "On-screen HUD/menu button icons: auto (keycaps when MnK is on), keyboard, or stock xbox.",
+            "On-screen HUD/menu button icons: auto (dynamic), keyboard, playstation, or stock xbox.",
         ),
         ControlRow::Bind(i) => {
             let m = mnk::CONTROLS[i];
@@ -1308,6 +1405,14 @@ fn show(s: &State) {
         ],
     ));
     rows.push(rule());
+    // The window's standing note: the upscaler, its quality preset and the
+    // FSR version are set in the launcher before launch (`super::launch_only`).
+    for line in wrap(foolery_core::i18n::text("menu.note.upscaler_lock"), (COLUMNS - 2) as usize)
+        .into_iter()
+        .take(2)
+    {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Fixed)]));
+    }
     let max_val = (WHEN_AT - VALUE_AT - 2) as usize;
     for slot in 0..VISIBLE {
         let Some(&o) = list.get(top + slot) else {
@@ -1334,12 +1439,12 @@ fn show(s: &State) {
                     fit_cols(&format!("< {} >", opt.display_text(pick(e))), max_val),
                     Tone::Value,
                 ));
-                let (w, t) = when_text(opt.when(s.live));
+                let (w, t) = when_column(opt, s.live);
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
                 spans.push(span(VALUE_AT, fit_cols(&opt.display_text(opt.wanted), max_val), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
+                let (w, t) = when_column(opt, s.live);
                 spans.push(span(WHEN_AT, w, t));
             }
         }
@@ -1369,6 +1474,11 @@ fn show(s: &State) {
                     String::new(),
                 )
             }
+            _ if super::launch_only(o.def) => (
+                foolery_core::i18n::text("menu.effect.launch_only").to_owned(),
+                Tone::Fixed,
+                foolery_core::i18n::format("menu.status.this_run", &[&o.display_text(o.running)]),
+            ),
             _ => {
                 let when = o.when(s.live);
                 let tone = if matches!(when, When::Now | When::Reset) {

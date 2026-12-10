@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod header;
 mod heap_events;
 mod hooks;
 mod inspect;
@@ -18,6 +19,7 @@ mod pieces;
 mod run;
 mod shader;
 mod subrender;
+mod subrender_order;
 mod translate;
 mod ziplogs;
 
@@ -194,11 +196,74 @@ enum Console {
     SeriesS,
 }
 
+/// `run`'s options in words, for the log's `launch` line: the ones given, without the title's
+/// path or its arguments' text.
+fn run_options(
+    unimplemented: Unimplemented,
+    strict: bool,
+    execute: bool,
+    console: Console,
+    stream_budget: Option<u64>,
+    card_budget: Option<u64>,
+    title_args: usize,
+) -> String {
+    let mut options = vec![match console {
+        Console::SeriesX => "--console series-x".to_owned(),
+        Console::SeriesS => "--console series-s".to_owned(),
+    }];
+    if execute {
+        options.push("--execute".to_owned());
+    }
+    if strict {
+        options.push("--strict".to_owned());
+    }
+    if matches!(unimplemented, Unimplemented::Zero) {
+        options.push("--unimplemented zero".to_owned());
+    }
+    if let Some(mb) = stream_budget {
+        options.push(format!("--stream-budget {mb}"));
+    }
+    if let Some(mb) = card_budget {
+        options.push(format!("--card-budget {mb}"));
+    }
+    if title_args > 0 {
+        options.push(format!("{title_args} arguments for the title"));
+    }
+    options.join(" ")
+}
+
+#[cfg(test)]
+#[test]
+fn run_options_are_said_without_the_titles_path() {
+    assert_eq!(
+        run_options(Unimplemented::Trap, false, true, Console::SeriesS, None, Some(6144), 0),
+        "--console series-s --execute --card-budget 6144"
+    );
+    assert_eq!(
+        run_options(Unimplemented::Zero, true, false, Console::SeriesX, Some(2500), None, 2),
+        "--console series-x --strict --unimplemented zero --stream-budget 2500 2 arguments for the title"
+    );
+}
+
 fn bridge_thanos_env() {
     // Map THANOS_* (and legacy JAXE_*) user/launcher switches into internal engine slots
     // at process entry (single-threaded, before logging or any crate reads env) so all
     // scripts, configs, and logs use THANOS_* without touching shader_cache.rs or
     // invalidating existing precompiled shader caches.
+    //
+    // A blank value (cmd keeps the space of `set THANOS_CONTROLS= && ...`) is unset: it neither
+    // sets its switch nor keeps the settings menu (F10) from choosing (larp RC2, #5152).
+    let blank: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let k = k.into_string().ok()?;
+            let ours = ["THANOS_", "JAXE_", "FOOLERY_"].iter().any(|p| k.starts_with(p));
+            (ours && v.to_string_lossy().trim().is_empty()).then_some(k)
+        })
+        .collect();
+    for k in blank {
+        // SAFETY: called at the start of main() before any worker threads are spawned.
+        unsafe { std::env::remove_var(&k) };
+    }
     let pairs: Vec<(String, String)> = std::env::vars()
         .filter_map(|(k, v)| {
             k.strip_prefix("THANOS_")
@@ -263,6 +328,8 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // The log's first lines: which build this is and what it runs on (larp RC2's header).
+            header::print(&run_options(unimplemented, strict, execute, console, stream_budget, card_budget, title_args.len()));
             if execute {
                 advisor::check();
                 mods::load_mfg();

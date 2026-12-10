@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandQueue, ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ID3D12CommandQueue, ID3D12Fence,
+    ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -26,10 +27,20 @@ use windows::core::Interface;
 use crate::ffx::{self, Header, OK, Resource};
 
 /// `FfxApiCreateContextFramegenerationFlags`.
+const ASYNC_WORKLOAD_SUPPORT: u32 = 1 << 0;
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
 const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
+
+fn async_workloads_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("FOOLERY_FSR_FG_ASYNC")
+            .ok()
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    })
+}
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
 const NO_SWAP_CHAIN: u32 = 1 << 3;
@@ -103,27 +114,54 @@ struct OverrideVersion {
     id: u64,
 }
 
+static FG_VERSION_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static FG_VERSION_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets FSR Frame Generation version override: `None` (env), `Some(1)` (`auto`),
+/// `Some(2)` (`3.1`), `Some(3)` (`4.0`). Bumps the epoch so an active FSR FG
+/// context rebuilds cleanly on the next present.
+pub fn set_fg_version(mode: Option<u8>) {
+    let val = mode.unwrap_or(0);
+    if FG_VERSION_OVERRIDE.swap(val, std::sync::atomic::Ordering::Relaxed) != val {
+        FG_VERSION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn version_epoch() -> u32 {
+    FG_VERSION_EPOCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn resolve_pinned_version(asked: &str) -> Option<(u64, String)> {
+    let asked = asked.trim();
+    if asked.is_empty() || asked.eq_ignore_ascii_case("default") || asked.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
+    let found = offered.iter().find(|(_, name)| name.contains(asked)).cloned();
+    match &found {
+        Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned"),
+        None => tracing::warn!(
+            asked,
+            offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
+            "FSR frame generation: requested version not offered by card; newest is taken"
+        ),
+    }
+    found
+}
+
 fn pinned_version() -> Option<(u64, String)> {
-    static PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
-    PINNED
-        .get_or_init(|| {
-            let asked = std::env::var("FOOLERY_FSR_FG_VERSION").ok()?.trim().to_owned();
-            if asked.is_empty() || asked.eq_ignore_ascii_case("default") {
-                return None;
-            }
-            let offered = ffx::versions(ffx::CREATE_FRAMEGENERATION);
-            let found = offered.iter().find(|(_, name)| name.contains(asked.as_str())).cloned();
-            match &found {
-                Some((_, name)) => tracing::info!(asked, version = %name, "FSR frame generation: version pinned by FOOLERY_FSR_FG_VERSION"),
-                None => tracing::warn!(
-                    asked,
-                    offered = ?offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>(),
-                    "FSR frame generation: FOOLERY_FSR_FG_VERSION names no version the card offers; newest is taken"
-                ),
-            }
-            found
-        })
-        .clone()
+    static ENV_PINNED: std::sync::OnceLock<Option<(u64, String)>> = std::sync::OnceLock::new();
+    match FG_VERSION_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => None,
+        2 => resolve_pinned_version("3.1"),
+        3 => resolve_pinned_version("4.0"),
+        _ => ENV_PINNED
+            .get_or_init(|| {
+                let asked = std::env::var("FOOLERY_FSR_FG_VERSION").ok()?;
+                resolve_pinned_version(&asked)
+            })
+            .clone(),
+    }
 }
 
 /// `ffxConfigureDescFrameGeneration`.
@@ -259,14 +297,15 @@ struct CreateSwapChain {
 }
 const _: () = assert!(size_of::<CreateSwapChain>() == 64);
 
-/// `FOOLERY_FSR_FG_PROXY=1`: use AMD's FidelityFX Frame-Generation replacement
-/// swap chain (enables smooth AMD presentation + native Anti-Lag 2 pairing).
+/// `FOOLERY_FSR_FG_PROXY` (default ON on AMD when unset): use AMD's FidelityFX
+/// Frame-Generation replacement swap chain for native presentation pacing and Anti-Lag 2 pairing.
+/// Set `FOOLERY_FSR_FG_PROXY=0` to force standard DXGI swap chain + manual pacer.
 pub(crate) fn proxy_requested() -> bool {
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         std::env::var("FOOLERY_FSR_FG_PROXY")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
 
@@ -392,6 +431,8 @@ unsafe extern "C" fn generation_callback(params: *mut Header, effect: *mut c_voi
     // SAFETY: SDK supplies `params`; `Proxy::configured` keeps `effect` alive.
     let result = unsafe { (api.dispatch)(&mut effect, params) };
     if result == OK {
+        // SAFETY: the SDK's own description, read only through its call.
+        unsafe { correct_generated(params) };
         crate::dlssfg::amd_generated();
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| tracing::info!("FSR frame generation: AMD swap chain dispatched its first generated frame"));
@@ -402,12 +443,50 @@ unsafe extern "C" fn generation_callback(params: *mut Header, effect: *mut c_voi
     result
 }
 
+/// The FSR 4 car fix ([`crate::fgcar::post`]) on a frame AMD's swap chain
+/// has just generated, recorded on the list AMD generated it on.
+///
+/// # Safety
+/// `params` is null or the SDK's dispatch description, live through the call.
+unsafe fn correct_generated(params: *mut Header) {
+    if params.is_null() || !crate::fgcar::post::kept() {
+        return;
+    }
+    // SAFETY: the caller's.
+    if unsafe { (*params).kind } != ffx::DISPATCH_FRAMEGENERATION {
+        return;
+    }
+    // SAFETY: a description of this kind is `ffxDispatchDescFrameGeneration`.
+    let generate = unsafe { &*params.cast::<Generate>() };
+    // SAFETY: the SDK's list and textures, live through its callback.
+    let (Some(list), Some(real), Some(out)) = (unsafe {
+        (
+            ID3D12GraphicsCommandList::from_raw_borrowed(&generate.list),
+            ID3D12Resource::from_raw_borrowed(&generate.picture.resource),
+            ID3D12Resource::from_raw_borrowed(&generate.outputs[0].resource),
+        )
+    }) else {
+        return;
+    };
+    let (Some(real_state), Some(out_state)) = (
+        crate::fgcar::post::state_of(generate.picture.state),
+        crate::fgcar::post::state_of(generate.outputs[0].state),
+    ) else {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        let (a, b) = (generate.picture.state, generate.outputs[0].state);
+        SAID.call_once(|| tracing::warn!(real = a, out = b, "FSR 4 frame generation car fix: left out (unknown texture states)"));
+        return;
+    };
+    crate::fgcar::post::apply(list, real, real_state, out, out_state, generate.frame);
+}
+
 /// A frame generation context of the runtime's.
 pub(crate) struct Context {
     handle: ffx::Context,
     next: AtomicU64,
     pub(crate) provider: String,
     pub(crate) memory: u64,
+    async_supported: bool,
     /// Its passes that are ours ([`crate::fgcar`]).
     pub(crate) patched: crate::fgcar::swap::Passes,
 }
@@ -452,6 +531,9 @@ pub(crate) struct Frame<'a> {
     pub hudless: Option<(&'a ID3D12Resource, u32)>,
     /// The car's marks ([`crate::fgcar`]), in a non-pixel shader read state.
     pub distortion: Option<&'a ID3D12Resource>,
+    /// The same marks for the FSR 4 car fix ([`crate::fgcar::post`]), applied
+    /// after AMD's generation instead of handed to AMD.
+    pub car_post: Option<&'a ID3D12Resource>,
 }
 
 impl Context {
@@ -464,7 +546,8 @@ impl Context {
     ) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let named = header_version()?;
-        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+        let want_async = with_proxy && async_workloads_enabled();
+        let create = |pin: Option<u64>, extra_flags: u32| -> Result<(u32, ffx::Context), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut over = OverrideVersion {
                 header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header },
@@ -477,7 +560,7 @@ impl Context {
             };
             let mut desc = CreateDesc {
                 header: Header { kind: ffx::CREATE_FRAMEGENERATION, next: &mut version.header },
-                flags,
+                flags: flags | extra_flags,
                 display: size,
                 max_render: render,
                 format: ffx::surface_format(format),
@@ -509,12 +592,23 @@ impl Context {
         } else {
             pinned_version()
         };
-        let make = || -> Result<(u32, ffx::Context), String> {
-            let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+        let mut async_supported = want_async;
+        let mut make = || -> Result<(u32, ffx::Context), String> {
+            let extra = if want_async { ASYNC_WORKLOAD_SUPPORT } else { 0 };
+            let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id), extra)?;
+            if (result != OK || handle.is_null()) && want_async {
+                // Retry synchronously if this runtime/effect combination refuses async compute.
+                let (sync_res, sync_handle) = create(pinned.as_ref().map(|(id, _)| *id), 0)?;
+                if sync_res == OK && !sync_handle.is_null() {
+                    async_supported = false;
+                    (result, handle) = (sync_res, sync_handle);
+                    tracing::info!("FSR frame generation: async compute not accepted by runtime; using synchronous proxy");
+                }
+            }
             if result != OK || handle.is_null() {
                 if !with_proxy && pinned.is_some() {
                     tracing::warn!(result, "FSR frame generation: pinned version refused; trying newest");
-                    (result, handle) = create(None)?;
+                    (result, handle) = create(None, 0)?;
                 } else if let (Some((asked_id, asked)), Some((id, name))) = (&pinned, &proxy_fallback) {
                     if asked_id != id {
                         tracing::warn!(
@@ -523,11 +617,17 @@ impl Context {
                             fallback = %name,
                             "FSR frame generation: AMD swap chain refused pinned effect; falling back to 3.1"
                         );
-                        (result, handle) = create(Some(*id))?;
+                        let (fb_res, fb_handle) = create(Some(*id), extra)?;
+                        if (fb_res != OK || fb_handle.is_null()) && want_async {
+                            async_supported = false;
+                            (result, handle) = create(Some(*id), 0)?;
+                        } else {
+                            (result, handle) = (fb_res, fb_handle);
+                        }
                     }
                 }
             } else if let (true, Some((_, name))) = (with_proxy, &pinned) {
-                tracing::info!(version = %name, "FSR frame generation: effect made for AMD swap chain");
+                tracing::info!(version = %name, async_compute = async_supported, "FSR frame generation: effect made for AMD swap chain");
             }
             Ok((result, handle))
         };
@@ -553,10 +653,14 @@ impl Context {
             } else if provider.starts_with("3.1.") {
                 tracing::warn!(provider, ?wanted, ?swapped, "FSR frame generation fixes: AMD's 3.1 passes not found; off");
             } else {
-                tracing::info!(provider, "FSR frame generation fixes: FSR 4 ML generator left untouched (car/shadow pass swaps apply to FSR 3.1)");
+                tracing::info!(
+                    provider,
+                    fg4_fix = crate::fgcar::on() && crate::fgcar::post::on(),
+                    "FSR frame generation fixes: FSR 4 ML generator kept as AMD made it; the car/shadow fix corrects its frames after it (FOOLERY_FG4_CAR_FIX)"
+                );
             }
         }
-        Ok(Context { handle, next: AtomicU64::new(0), provider, memory, patched: swapped })
+        Ok(Context { handle, next: AtomicU64::new(0), provider, memory, async_supported, patched: swapped })
     }
 
     pub(crate) fn generate(
@@ -574,14 +678,17 @@ impl Context {
             return Err("previous AMD presentation context is still attached".to_owned());
         }
         let frame = self.next.fetch_add(1, Relaxed);
+        if let Some(field) = f.car_post {
+            crate::fgcar::post::keep(list, field, frame);
+        }
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
         let on_proxy = proxy.is_some();
         let flags = if on_proxy { 0 } else { NO_SWAP_CHAIN };
         let frame_ms = if f.frame_ms.is_finite() && f.frame_ms > 0.0 {
-            f.frame_ms
+            f.frame_ms.clamp(1.0, 200.0)
         } else if f.present_ms.is_finite() && f.present_ms > 0.0 {
-            f.present_ms
+            f.present_ms.clamp(1.0, 200.0)
         } else {
             33.33
         };
@@ -597,7 +704,7 @@ impl Context {
             generation_callback: if on_proxy { generation_callback as *const c_void } else { std::ptr::null() },
             generation_callback_context: if on_proxy { handle } else { std::ptr::null_mut() },
             enabled: true,
-            allow_async: false,
+            allow_async: on_proxy && self.async_supported,
             hudless: f.hudless.map_or(Resource::NONE, |(t, state)| ffx::resource(t, state)),
             flags,
             only_generated: false,
@@ -664,6 +771,16 @@ impl Context {
         let result = unsafe { (api.dispatch)(&mut handle, &generate.header) };
         if result != OK {
             return Err(format!("the generation returned FidelityFX {result}"));
+        }
+        if f.car_post.is_some() {
+            crate::fgcar::post::apply(
+                list,
+                f.picture,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                frame,
+            );
         }
         Ok(())
     }
@@ -798,6 +915,7 @@ mod tests {
                     forward: [0.0, 0.0, 1.0],
                     hudless: None,
                     distortion: None,
+                    car_post: None,
                 };
                 effect.generate(&list, &frame, Some(&mut proxy)).expect("effect.generate");
                 list.Close().unwrap();
@@ -810,9 +928,24 @@ mod tests {
             let amd_gen = crate::dlssfg::amd_presents_generated();
             println!("LIVE_TEST: antilag_status_after={al_status:?} amd_presents_generated={amd_gen}");
             proxy.disable(&chain);
+            // Simulate toggling Frame Gen off -> on (2 -> 3 buffers) -> off (3 -> 2 buffers).
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            if fence.GetCompletedValue() < 1 {
+                fence.SetEventOnCompletion(1, event).unwrap();
+                windows::Win32::System::Threading::WaitForSingleObject(event, windows::Win32::System::Threading::INFINITE);
+            }
+            drop(in_flight);
+            let _ = windows::Win32::Foundation::CloseHandle(event);
+            crate::antilag::end_of_frame();
+            crate::antilag::frame_type(false);
+            chain.Present(0, DXGI_PRESENT(0)).ok().expect("non-FG Present with disabled proxy");
+            chain.ResizeBuffers(3, 640, 480, desc.Format, DXGI_SWAP_CHAIN_FLAG(0)).expect("ResizeBuffers 2->3");
+            chain.ResizeBuffers(2, 640, 480, desc.Format, DXGI_SWAP_CHAIN_FLAG(0)).expect("ResizeBuffers 3->2");
             assert!(amd_gen, "AMD swap chain never dispatched an interpolated frame!");
             assert!(al_status.1 && al_status.3 && al_status.4 > 0, "Anti-Lag 2 not active+paired: {al_status:?}");
-            drop((in_flight, chain, proxy));
+            drop((chain, proxy));
             let _ = DestroyWindow(hwnd);
         }
     }

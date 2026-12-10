@@ -21,6 +21,33 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Device10;
 /// from that texture by a copy on the host") names it.
 const CASTS: [(u32, u32); 1] = [(42, 67)];
 
+/// Written sRGB formats paired with their linear UNORM twin (`(unorm, srgb)`
+/// + same-family 32-bit formats) so RDNA 4 keeps hardware DCC active on
+/// UAV-written textures via `CreateCommittedResource3` / `CreatePlacedResource2`
+/// instead of downgrading them to `_TYPELESS`.
+const SRGB_UNORM_CASTS: [(u32, &[u32]); 3] = [
+    (28, &[29, 30, 31, 32]), // R8G8B8A8_UNORM -> SRGB, UINT, SNORM, SINT
+    (87, &[91]),             // B8G8R8A8_UNORM -> SRGB
+    (88, &[93]),             // B8G8R8X8_UNORM -> SRGB
+];
+
+/// Whether typed + castable sRGB resources (`FOOLERY_CASTABLE_FORMATS`,
+/// default on for RDNA 4 with `RelaxedFormatCastingSupported`) should replace
+/// `_TYPELESS` on UAV-written sRGB textures to preserve hardware DCC.
+pub(crate) fn castable_srgb_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let env = std::env::var("FOOLERY_CASTABLE_FORMATS")
+            .ok()
+            .or_else(|| std::env::var("LARP_CASTABLE_FORMATS").ok());
+        match env.as_deref().map(str::trim) {
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+            _ => crate::amdgen::host_is_rdna4(),
+        }
+    })
+}
+
 /// The host device to make castable textures with: if the host has
 /// `ID3D12Device10` and reports relaxed format casting. Asked once
 /// (`Host::format_casting`), and said.
@@ -59,6 +86,18 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
     } else {
         Vec::new()
     };
+    if castable_srgb_enabled()
+        && flags & UNORDERED != 0
+        && flags & DEPTH == 0
+        && samples <= 1
+        && let Some(&(_, extra)) = SRGB_UNORM_CASTS.iter().find(|&&(unorm, _)| unorm == format)
+    {
+        for &f in extra {
+            if !casts.contains(&f) {
+                casts.push(f);
+            }
+        }
+    }
     for f in title.iter().map(|&f| crate::resource::pc_format(f)) {
         if f != 0 && f != format && !casts.contains(&f) {
             casts.push(f);
@@ -191,4 +230,153 @@ pub(crate) fn report(frames: f64) {
         at(N::SameFamilyOther),
         at(N::TitleLists),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "requires D3D12 hardware GPU with RelaxedFormatCasting"]
+    fn castable_srgb_dcc_live_d3d12() {
+        use windows::Win32::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        let mut debug: Option<ID3D12Debug> = None;
+        unsafe {
+            let _ = D3D12GetDebugInterface(&mut debug);
+            if let Some(d) = &debug {
+                d.EnableDebugLayer();
+            }
+        }
+        let mut dev: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.expect("D3D12CreateDevice");
+        let dev = dev.expect("device");
+        let mut opts12 = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        unsafe {
+            dev.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut opts12).cast(),
+                size_of_val(&opts12) as u32,
+            )
+        }
+        .expect("OPTIONS12");
+        assert!(opts12.RelaxedFormatCastingSupported.as_bool(), "RelaxedFormatCastingSupported required");
+        let dev10: ID3D12Device10 = dev.cast().expect("ID3D12Device10");
+        let info_queue = dev.cast::<ID3D12InfoQueue>().ok();
+
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 256,
+            Height: 256,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+        };
+        let casts = [
+            DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_R8G8B8A8_UINT,
+            DXGI_FORMAT_R8G8B8A8_SNORM,
+            DXGI_FORMAT_R8G8B8A8_SINT,
+        ];
+        let clear = D3D12_CLEAR_VALUE {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            Anonymous: D3D12_CLEAR_VALUE_0 { Color: [0.0, 0.0, 0.0, 1.0] },
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            dev10.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                Some(&clear),
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(&casts),
+                &mut tex,
+            )
+        }
+        .expect("CreateCommittedResource3 with R8G8B8A8_UNORM + SRGB cast list");
+        let tex = tex.expect("texture");
+
+        let mk_heap = |ty| -> ID3D12DescriptorHeap {
+            unsafe {
+                dev.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: ty,
+                    NumDescriptors: 4,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            }
+            .expect("CreateDescriptorHeap")
+        };
+        let rtv_heap = mk_heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        let srv_uav_heap = mk_heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        let inc = unsafe { dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        let rtv_h = unsafe { rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let srv_h = unsafe { srv_uav_heap.GetCPUDescriptorHandleForHeapStart() };
+        let uav_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_h.ptr + inc as usize };
+        let uav_uint_h = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: srv_h.ptr + 2 * inc as usize };
+
+        let rtv_desc = D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+            },
+        };
+        let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        let uav_uint_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UINT,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        unsafe {
+            dev.CreateRenderTargetView(&tex, Some(&rtv_desc), rtv_h);
+            dev.CreateShaderResourceView(&tex, Some(&srv_desc), srv_h);
+            dev.CreateUnorderedAccessView(&tex, None, Some(&uav_desc), uav_h);
+            dev.CreateUnorderedAccessView(&tex, None, Some(&uav_uint_desc), uav_uint_h);
+        }
+
+        if let Some(iq) = info_queue {
+            let n = unsafe { iq.GetNumStoredMessagesAllowedByRetrievalFilter() };
+            let mut errs = Vec::new();
+            for i in 0..n {
+                let mut sz = 0usize;
+                let _ = unsafe { iq.GetMessage(i, None, &mut sz) };
+                let mut buf = vec![0u8; sz];
+                if unsafe { iq.GetMessage(i, Some(buf.as_mut_ptr().cast()), &mut sz) }.is_ok() {
+                    let msg = unsafe { &*buf.as_ptr().cast::<D3D12_MESSAGE>() };
+                    if msg.Severity == D3D12_MESSAGE_SEVERITY_ERROR || msg.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION {
+                        let txt = unsafe { std::ffi::CStr::from_ptr(msg.pDescription.cast()) }.to_string_lossy().into_owned();
+                        errs.push(txt);
+                    }
+                }
+            }
+            assert!(errs.is_empty(), "D3D12 Debug errors: {errs:#?}");
+        }
+        println!("CASTABLE_SRGB_LIVE: CreateCommittedResource3 + SRGB RTV/SRV + UNORM/UINT UAV ok (0 D3D12 errors)");
+    }
 }

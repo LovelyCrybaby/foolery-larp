@@ -57,6 +57,13 @@ function Get-ThanosHardware {
     }
     $cs = Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue
     $cpuObj = Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | Select-Object -First 1
+    # Commit limit (RAM + page file, as Windows sizes it now) and whether the page file can grow
+    # mid-game: entering the world charges 12-15 GB of commit at once, and a page file that has to
+    # grow then stalls the title for seconds (or fails at its cap: a crash).
+    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue
+    $pfAuto = [bool]($cs -and $cs.AutomaticManagedPagefile)
+    $pfSettings = @(Get-CimInstance Win32_PageFileSetting -ErrorAction SilentlyContinue)
+    $pfGrows = $pfAuto -or [bool]($pfSettings | Where-Object { $_.InitialSize -eq 0 -or $_.InitialSize -lt $_.MaximumSize })
     [pscustomobject]@{
         Vendor    = $vendor
         Gpu       = $gpuName
@@ -66,7 +73,28 @@ function Get-ThanosHardware {
         RamGB     = if ($cs) { [int][math]::Round($cs.TotalPhysicalMemory / 1GB) } else { 16 }
         Threads   = [Environment]::ProcessorCount
         Cpu       = if ($cpuObj) { ([string]$cpuObj.Name).Trim() } else { 'Unknown CPU' }
+        CommitLimitGB = if ($os) { [math]::Round(([double]$os.TotalVirtualMemorySize * 1KB) / 1GB, 1) } else { 0 }
+        PagefileAuto  = $pfAuto
+        PagefileGrows = $pfGrows
     }
+}
+
+# The least commit limit (RAM + page file) the logs show a run needs: about 35-38 GB in use at the
+# main menu on one PC plus the 12-15 GB entering the world charges, with headroom.
+$ThanosMinCommitGB = 48
+
+function Get-ThanosMemoryAdvice {
+    param($Hardware)
+    $notes = @()
+    if (-not $Hardware -or -not $Hardware.PSObject.Properties['CommitLimitGB'] -or $Hardware.CommitLimitGB -le 0) { return $notes }
+    if ($Hardware.CommitLimitGB -lt $ThanosMinCommitGB) {
+        $need = [math]::Max(0, [math]::Ceiling($ThanosMinCommitGB - $Hardware.RamGB))
+        $notes += "PAGE FILE: memory limit is $($Hardware.CommitLimitGB) GB (RAM + page file); runs can need ~$ThanosMinCommitGB GB. Set a fixed page file of at least $need GB (initial = maximum)."
+    }
+    if ($Hardware.PagefileGrows) {
+        $notes += 'PAGE FILE: Windows grows it during play (system managed or initial < maximum): this stalls the game for seconds and can fail at its cap. Set initial = maximum.'
+    }
+    $notes
 }
 
 function Resolve-ThanosCacheRoot {
@@ -803,28 +831,20 @@ function Get-ThanosLaunchSpec {
     # Write interactive picture/performance settings to data\<TitleId>\settings.ini
     # instead of locking them with THANOS_* env vars so they stay live-editable in F3!
     $game['frame_rate'] = if ($rate -eq 'Uncapped') { '0' } elseif ($fg30) { '30' } else { $rate }
+    # '30 game, 60 shown' needs a generator: DLSS on NVIDIA, XeSS everywhere else. XeSS frame
+    # generation runs on Radeon RX 5000+ and GeForce GTX 10+ since XeSS SDK 2.1 (the launcher fetches
+    # SDK 3.0.2 at launch, FSR if that fails); its latency library (XeLL) takes Anti-Lag 2's place.
     $fgPick = if ($fg30 -and $Settings.FrameGen -eq 'Off') {
         if ($isNv) { 'DLSS 2x' } else { 'XeSS 2x' }
     } else {
         [string]$Settings.FrameGen
     }
     if ($fgPick -like 'DLSS*' -and -not $isNv) { $fgPick = 'FSR 2x' }
+    # XeSS multi-frame generation (3x/4x) is Intel Arc only: 2x on other cards (the SDK caps it there).
+    $xessCapped = ($fgPick -match '^XeSS [34]x$') -and -not $isIntel
+    if ($xessCapped) { $fgPick = 'XeSS 2x' }
 
-    $uwSize = $null
-    if ($Settings.Ultrawide -and $Settings.Ultrawide -ne 'Off') {
-        if ($Settings.Ultrawide -like 'Auto*') {
-            try {
-                $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-                if ($b.Width / [double]$b.Height -gt 1.85) { $uwSize = "$($b.Width)x$($b.Height)" }
-            } catch { }
-        } else {
-            $uwSize = ($Settings.Ultrawide -split ' ')[0]
-        }
-    }
-    if ($uwSize) {
-        $e['THANOS_ULTRAWIDE_DLL'] = Join-Path $RootDir 'ultrawide\ultrawide-mod.dll'
-        $res = "$uwSize ultrawide"
-    } elseif ($res -ne 'Game') {
+    if ($res -ne 'Game') {
         $game['resolution'] = switch ($res) {
             '4K'    { '3840x2160' }
             '1440p' { '2560x1440' }
@@ -834,6 +854,40 @@ function Get-ThanosLaunchSpec {
         }
     } else {
         $game['resolution'] = 'default'
+    }
+
+    $uwSize = $null
+    $uwStretch = $false
+    $uwMode = if ($Settings.Contains('Ultrawide')) { [string]$Settings.Ultrawide } else { 'Off' }
+    if ($uwMode -and $uwMode -ne 'Off') {
+        if ($uwMode -like 'Fill*') {
+            $uwStretch = $true
+        } elseif ($uwMode -like 'Auto*') {
+            try {
+                $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+                if ($b.Height -gt 0 -and ($b.Width / [double]$b.Height) -gt 1.85) {
+                    $uwSize = "$($b.Width)x$($b.Height)"
+                }
+            } catch { }
+        } elseif ($uwMode -match '^(\d+x\d+)\b') {
+            $uwSize = $Matches[1]
+        } else {
+            $uwStretch = $true
+        }
+    }
+    $uwModDll = Join-Path $RootDir 'ultrawide\ultrawide-mod.dll'
+    # Sizes the layer outputs natively (game build 1.0.2.1; larp 1.3.0's native ultrawide output):
+    # the swap chain, the display mode and the UI pool are made at that size, the UI stays 16:9 in the middle.
+    $uwNative = @('2560x1080', '3440x1440', '3840x1080', '3840x1200', '3840x1600', '5120x1440')
+    if ($uwSize -and (Test-Path -LiteralPath $uwModDll)) {
+        $e['THANOS_ULTRAWIDE_DLL'] = $uwModDll
+        $res = "$uwSize ultrawide"
+    } elseif ($uwSize -and ($uwNative -contains $uwSize)) {
+        $game['resolution'] = $uwSize
+        $res = "$uwSize native ultrawide"
+    } elseif ($uwStretch -or $uwSize) {
+        $e['THANOS_STRETCH'] = '1'
+        $res = if ($uwSize) { "$res (UW Stretch $uwSize)" } else { "$res (UW Stretch)" }
     }
 
     if ($up -in 'FSR', 'DLSS', 'XeSS') {
@@ -857,27 +911,36 @@ function Get-ThanosLaunchSpec {
         $up = $autoUp
         if ($native) { $game['upscaler_mode'] = 'native'; $uq = 'Native' }
     }
-    if ($fgPick -eq 'Off' -or $fgPick -like 'XeSS*') { $game['frame_generation'] = 'off' }
+    if ($fgPick -eq 'Off') { $game['frame_generation'] = 'off' }
     if ($fgPick -eq 'FSR 2x') {
         $game['frame_generation'] = '2x'
         $game['frame_generator']  = 'fsr'
-        if ($isAmd) { $e['THANOS_FSR_FG_PROXY'] = '1' }
     } elseif ($fgPick -match '^DLSS (\d)x$') {
         $game['frame_generation'] = "$($Matches[1])x"
         $game['frame_generator']  = 'dlss'
     } elseif ($fgPick -match '^XeSS (\d)x$') {
-        $e['THANOS_XESS_FG'] = $Matches[1]
+        $game['frame_generation'] = "$($Matches[1])x"
+        $game['frame_generator']  = 'xess'
+        $e['THANOS_XESS_FG']      = $Matches[1]
     }
+    if ($isAmd -and $fgPick -notlike 'XeSS*') { $e['THANOS_FSR_FG_PROXY'] = '1' }
 
     $e['THANOS_DISPLAY_MODE'] = ([string]$Settings.Window).ToLowerInvariant()
     $game['borderless'] = if ($Settings.Window -eq 'Windowed') { 'off' } else { 'on' }
+    # The Ultimate edition's upgrade and its add-on pack are owned unless the toggle is Off (saves made with their
+    # items need them: makeup came out black, ammo and autosave broke without). Off = standard edition.
+    if ($Settings.Contains('Ultimate') -and $Settings.Ultimate -eq 'Off') { $e['THANOS_OWNED_ADDONS'] = '0' }
     $e['THANOS_CONTROLS'] = switch ($Settings.Controls) {
         'Mouse and keyboard' { 'mnk' }
         'Controller only'    { 'pad' }
         default              { 'auto' }
     }
     if ($Settings.Controls -eq 'Controller only') { $e['THANOS_MNK'] = '0' }
-    switch ($Settings.Prompts) {
+    $effectivePrompts = $Settings.Prompts
+    if ($Settings.Controls -eq 'Controller only' -and $effectivePrompts -eq 'Keyboard') {
+        $effectivePrompts = 'Xbox'
+    }
+    switch ($effectivePrompts) {
         'Keyboard'    { $e['THANOS_PROMPTS'] = 'keys' }
         'PlayStation' { $e['THANOS_PROMPTS'] = 'playstation' }
         'Xbox'        { $e['THANOS_PROMPTS'] = 'xbox' }
@@ -898,12 +961,17 @@ function Get-ThanosLaunchSpec {
     # NVIDIA Reflex on NVIDIA, safe no-op on Intel
     if ($Settings.AntiLag -eq 'On') {
         if ($isAmd) {
-            $e['THANOS_ANTILAG2'] = '1'
-            if ($fgPick -eq 'FSR 2x') { $e['THANOS_ANTILAG2_FG'] = '1' }
+            $e['THANOS_ANTILAG2']    = '1'
+            # Anti-Lag 2 pauses while frames are generated and works whenever frame generation is off:
+            # paired with FSR FG it held 20-180 ms of each frame in every lock-up of the logs analysed
+            # (17 fps and 5 fps). 'AntiLagWithFG=On' in Thanos Larp.ini pairs them again; the exe's
+            # safety switch then watches the holds (THANOS_ANTILAG2_FG_MAX_SHARE).
+            $e['THANOS_ANTILAG2_FG'] = if ($Settings.Contains('AntiLagWithFG') -and $Settings.AntiLagWithFG -eq 'On') { '1' } else { '0' }
+            $game['reflex']          = 'on'
         }
         elseif ($isNv) { $game['reflex'] = 'on' }
-    } elseif ($isNv) {
-        $game['reflex'] = 'off'
+    } else {
+        if ($isAmd -or $isNv) { $game['reflex'] = 'off' }
     }
 
     # AMD-only wave-uniform & RDNA2 mesh crash fixes (never applied to NVIDIA or Intel GPUs!)
@@ -924,13 +992,19 @@ function Get-ThanosLaunchSpec {
         $e['THANOS_PIPELINE_SMOOTH'] = '1'
         if ($Settings.Compile -eq 'Smooth (4 ms)') { $e['THANOS_PIPELINE_WAIT_MS'] = '4' }
     }
-    if ($Settings.Contains('FsrVersion')) {
-        if ($Settings.FsrVersion -eq 'FSR 3.1') { $e['THANOS_FSR_VERSION'] = '3.1' }
-        elseif ($Settings.FsrVersion -eq 'FSR 4') { $e['THANOS_FSR_VERSION'] = '4' }
+    $game['fsr_version'] = if ($Settings.Contains('FsrVersion') -and $Settings.FsrVersion -eq 'FSR 3.1') {
+        '3.1'
+    } elseif ($Settings.Contains('FsrVersion') -and $Settings.FsrVersion -eq 'FSR 4') {
+        '4'
+    } else {
+        'auto'
     }
-    if ($Settings.Contains('SwapBuffers')) {
-        if ($Settings.SwapBuffers -like '2*') { $e['THANOS_SWAP_BUFFERS'] = '2' }
-        elseif ($Settings.SwapBuffers -like '3*') { $e['THANOS_SWAP_BUFFERS'] = '3' }
+    $game['swap_buffers'] = if ($Settings.Contains('SwapBuffers') -and $Settings.SwapBuffers -like '2*') {
+        '2'
+    } elseif ($Settings.Contains('SwapBuffers') -and $Settings.SwapBuffers -like '3*') {
+        '3'
+    } else {
+        'auto'
     }
     if ($Settings.Contains('BufferAhead')) {
         if ($Settings.BufferAhead -eq 'On') { $e['THANOS_BUFFER_AHEAD'] = '1' }
@@ -940,11 +1014,13 @@ function Get-ThanosLaunchSpec {
         if ($Settings.SendAsPrepared -eq 'On') { $e['THANOS_SEND_AS_PREPARED'] = '1' }
         elseif ($Settings.SendAsPrepared -eq 'Measure') { $e['THANOS_SEND_AS_PREPARED'] = 'report' }
     }
-    if ($Settings.Contains('FsrFgVersion') -and $Settings.FsrFgVersion -in '3.1', '4.0') {
-        $e['THANOS_FSR_FG_VERSION'] = $Settings.FsrFgVersion
+    $game['fsr_fg_version'] = if ($Settings.Contains('FsrFgVersion') -and $Settings.FsrFgVersion -in '3.1', '4.0') {
+        $Settings.FsrFgVersion
     } elseif ($fgPick -eq 'FSR 2x') {
         # Default to FSR 3.1 FG so fgcar moving-car and shadow de-ghosting runs unless 4.0 is picked explicitly
-        $e['THANOS_FSR_FG_VERSION'] = '3.1'
+        '3.1'
+    } else {
+        'auto'
     }
     if ($Settings.Contains('WaveLanes')) {
         if ($Settings.WaveLanes -in '32', '64') { $e['THANOS_HOST_MAX_WAVE'] = $Settings.WaveLanes }
@@ -973,24 +1049,31 @@ function Get-ThanosLaunchSpec {
     $game['first_person'] = if ($Settings.FirstPerson -eq 'On') { 'on' } else { 'off' }
 
     # High-RAM & Performance switches
-    $e['THANOS_OPT_EVEN_PACING']   = if ($Settings.EvenPacing -eq 'Off') { '0' } else { '1' }
-    $e['THANOS_OPT_HIGH_RAM_PERF'] = if ($Settings.HighRamPerf -eq 'Off') { '0' } else { '1' }
+    $game['even_pacing']           = if ($Settings.EvenPacing -eq 'Off') { 'off' } else { 'on' }
+    # High-RAM residency only with 40 GB of RAM or more: below that it keeps caches 20 s and trims them
+    # only under 2 GB of commit headroom, and the logs show PCs near out-of-memory with it on.
+    $highRam = ($Settings.HighRamPerf -ne 'Off') -and ($Hardware.RamGB -ge 40)
+    $e['THANOS_OPT_HIGH_RAM_PERF'] = if ($highRam) { '1' } else { '0' }
     $e['THANOS_FEED_DIRECT']       = if ($Settings.Contains('DirectFeed') -and $Settings.DirectFeed -eq 'Off') { '0' } else { '1' }
     $e['THANOS_ASYNC_SAVES']       = if ($Settings.Contains('AsyncSaves') -and $Settings.AsyncSaves -eq 'Off') { '0' } else { '1' }
-    $e['THANOS_CLOSE_RECOVER']     = if ($Settings.CloseRecover -eq 'Off') { '0' } else { '1' }
+    $game['close_recover']         = if ($Settings.CloseRecover -eq 'Off') { 'off' } else { 'on' }
     if ($Settings.Contains('EffectsPreset') -and $Settings.EffectsPreset -and $Settings.EffectsPreset -ne 'Off') {
         $e['THANOS_EFFECTS_PRESET'] = $Settings.EffectsPreset.ToLowerInvariant()
     }
     if ($Settings.Contains('LightingPreset') -and $Settings.LightingPreset -and $Settings.LightingPreset -ne 'Off') {
         $e['THANOS_LIGHTING_PRESET'] = $Settings.LightingPreset.ToLowerInvariant()
     }
-    $e['THANOS_VIGNETTE'] = if ($Settings.Contains('Vignette') -and $Settings.Vignette -eq 'Off') { 'off' } else { 'on' }
-    $e['THANOS_DOF']      = if ($Settings.Contains('DepthOfField') -and $Settings.DepthOfField -eq 'Off') { 'off' } else { 'on' }
+    $vig = if ($Settings.Contains('Vignette') -and $Settings.Vignette -eq 'Off') { 'off' } else { 'on' }
+    $dof = if ($Settings.Contains('DepthOfField') -and $Settings.DepthOfField -eq 'Off') { 'off' } else { 'on' }
+    $game['vignette']       = $vig
+    $game['depth_of_field'] = $dof
+    $e['THANOS_VIGNETTE']   = $vig
+    $e['THANOS_DOF']        = $dof
 
-    if ($Settings.Anisotropy -and $Settings.Anisotropy -ne 'Game Default') {
-        if ($Settings.Anisotropy -match '^(\d+)') { $e['THANOS_MIN_ANISOTROPY'] = $Matches[1] }
+    $game['anisotropy'] = if ($Settings.Anisotropy -and $Settings.Anisotropy -ne 'Game Default' -and $Settings.Anisotropy -match '^(\d+)') {
+        $Matches[1]
     } else {
-        $e['THANOS_MIN_ANISOTROPY'] = '1'
+        'default'
     }
 
     if ($Settings.DStorageStagingMB -match '^\d+$') {
@@ -1001,9 +1084,35 @@ function Get-ThanosLaunchSpec {
     } elseif ($console -eq 'Series S') {
         $e['THANOS_KEPT_MIP_MB'] = '128'
     } else {
-        $e['THANOS_KEPT_MIP_MB'] = '2048'
+        $e['THANOS_KEPT_MIP_MB'] = $(if ($Hardware.RamGB -ge 24) { '1024' } else { '512' })
     }
-    $e['THANOS_ALIAS_SHARE'] = if ($console -eq 'Series S') { '1' } else { '0' }
+    # Alias pool copies share memory on Series S and on cards of 16 GB or less (larp 1.3.0 / jaxe).
+    $e['THANOS_ALIAS_SHARE'] = if ($console -eq 'Series S' -or $Hardware.VramGB -le 16) { '1' } else { '0' }
+
+    # Ported from larp 1.3.0 (defaults as larp's launcher sets them; each can be overridden in Extra).
+    $e['THANOS_PRIORITY_BOOST']    = 'keep'   # the title's request to turn off priority boost is acknowledged, not passed on
+    # THANOS_TITLE_PRIO_CLAMP is left off: clamping the game's threads to "above normal"
+    # starved its audio thread (crackling/dropouts in RC1-RC3). THANOS_TITLE_PRIO_CLAMP=1 in Extra turns it on.
+    $e['THANOS_MESH_EXACT']        = '1'      # exact vertex/primitive counts in mesh shaders
+    $e['THANOS_TEXTURE_AT_CACHE']  = '1'
+    $e['THANOS_COPY_MEMO']         = '1'
+    $e['THANOS_KEEP_USED']         = '1'
+    $e['THANOS_WAIT_SPIN_US']      = '50'
+    $e['THANOS_HITCH_MS']          = '40'     # stutter log: frames of 40 ms or more
+    $e['THANOS_PIPELINE_SKIP_MS']  = '1500'
+    # Ported from larp 1.3.0 RC2 (each can be overridden in Extra, e.g. THANOS_RT_STRUCT_CACHE=0).
+    $e['THANOS_RT_FAST_TRACE']     = '1'      # ray tracing structures built for faster tracing (top levels, never-refitted)
+    $e['THANOS_RT_STRUCT_CACHE']   = '1'      # a reloaded structure already built from the same inputs is reused
+    $e['THANOS_LOAD_RESET']        = '1'      # frame reset 5 s after a load (shadow/light flicker)
+    # PCs with 32 GB of RAM or more: the first run records the game's DirectStorage reads, later runs read up to
+    # 6 GB of them into the Windows file cache ahead of the game (stops below 4 GB of free RAM).
+    if ($Hardware.RamGB -ge 32) { $e['THANOS_DSTORAGE_PREFETCH_MB'] = '6144' }
+    # Cards of 10 GB or more: the streaming pool starts at 3.6 GB and grows 256 MB at a time while it is full and
+    # the card has 2 GB to spare (never past a third of a card under 14 GB).
+    if ($Hardware.VramGB -ge 10 -and $console -ne 'Series S') {
+        $e['THANOS_STREAM_AUTO']     = '1'
+        $e['THANOS_STREAM_FLOOR_MB'] = '3600'
+    }
 
     if ($Settings.RayTracing -eq 'On')  { $e['THANOS_RT'] = '1' }
     elseif ($Settings.RayTracing -eq 'Off') { $e['THANOS_RT'] = '0' }
@@ -1024,10 +1133,29 @@ function Get-ThanosLaunchSpec {
     $cacheResolved = Resolve-ThanosCacheRoot -Path $Settings.CacheDir
     if (-not $cacheResolved) { $cacheResolved = Join-Path $RootDir 'cache' }
 
-    $sum = "$prof | $console | $res | $up $uq | ${rate} FPS | AF $($Settings.Anisotropy) | RAM Perf $($Settings.HighRamPerf)"
+    $ramPerf = if ($highRam) { 'On' } elseif ($Settings.HighRamPerf -ne 'Off') { 'Off (<40 GB RAM)' } else { 'Off' }
+    $sum = "$prof | $console | $res | $up $uq | ${rate} FPS | AF $($Settings.Anisotropy) | RAM Perf $ramPerf"
     if ($fgPick -ne 'Off') { $sum += " | FG $fgPick" }
-    if ($e.Contains('THANOS_ANTILAG2')) { $sum += ' | Anti-Lag 2' }
+    if ($e.Contains('THANOS_ANTILAG2')) {
+        $sum += $(if ($fgPick -like 'XeSS*') { ' | XeLL (in place of Anti-Lag 2)' }
+                  elseif ($fgPick -ne 'Off' -and $e['THANOS_ANTILAG2_FG'] -eq '0') { ' | Anti-Lag 2 (paused during FG)' }
+                  else { ' | Anti-Lag 2' })
+    }
     elseif ($isNv -and $game['reflex'] -eq 'on') { $sum += ' | Reflex' }
+
+    # Notes shown under the summary and written to the cache log at launch (nothing is changed by them).
+    $advice = @()
+    if ($fgPick -ne 'Off' -and $uq -eq 'Native') {
+        $advice += 'GPU HEADROOM: Native + frame generation keeps the GPU at ~100% (the lock-ups in the logs). Upscale Quality = Quality is recommended.'
+    }
+    if ($Settings.HighRamPerf -ne 'Off' -and -not $highRam) {
+        $advice += "RAM PERF: On needs 40 GB of RAM or more; this PC has $($Hardware.RamGB) GB, so it runs Off."
+    }
+    $advice += @(Get-ThanosMemoryAdvice -Hardware $Hardware)
+    if ($xessCapped) {
+        $advice += "XESS: 3x/4x frame generation needs an Intel Arc GPU; it runs as 2x on this one."
+    }
+    $advice += 'UPSCALER: upscaler, quality preset and FSR version are set here before launch (locked in F10); render scale and frame generation stay changeable in-game.'
 
     [pscustomobject]@{
         Env      = $e
@@ -1036,5 +1164,6 @@ function Get-ThanosLaunchSpec {
         CacheDir = $cacheResolved
         Summary  = $sum
         UwSize   = $uwSize
+        Advice   = $advice
     }
 }

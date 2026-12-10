@@ -554,6 +554,8 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    // The last save, if still being written, on disk before the process ends.
+    super::xgamesave::flush("title ended");
     // Compiled host pipelines kept for the next run.
     foolery_gpu::pipeline::save_pipeline_cache();
     // SAFETY: ends this process, as the console ends a suspended title.

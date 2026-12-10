@@ -1,5 +1,5 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active (a full, owned game); the Ultimate upgrade and add-on pack are owned (THANOS_OWNED_ADDONS=0: not); what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -141,7 +141,7 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// The durables owned unless THANOS_OWNED_ADDONS=0; every other one is not owned.
 const OWNED_DURABLES: &[&str] = &[
     "9PN4LLBR8RCH", // an edition upgrade
     "9PLVSSH8849X", // an add-on pack
@@ -154,9 +154,11 @@ extern "system" fn license_for_durables_async(
     block: *mut AsyncBlock,
 ) -> HRESULT {
     let id = text(store_id);
-    // Owned only on request (FOOLERY_OWNED_ADDONS=1): owned, the title loads the add-ons' content, which this
-    // install doesn't have, and stops in a system pause (map, menus, cutscenes and vehicles hung from 06.4 on).
-    let owned = std::env::var_os("FOOLERY_OWNED_ADDONS").is_some_and(|v| v == "1")
+    // Owned (THANOS_OWNED_ADDONS=0 turns it off, the launcher's Ultimate Edition = Off): saves with the add-ons'
+    // items need them (makeup came out black, ammo and autosave broke without). Owned, the title loads the
+    // add-ons' content, and some installs stopped in a system pause (map, menus, cutscenes and vehicles hung from
+    // 06.4 on): turn it off if that happens.
+    let owned = !std::env::var_os("FOOLERY_OWNED_ADDONS").is_some_and(|v| v == "0")
         && id.as_deref().is_some_and(|s| OWNED_DURABLES.contains(&s));
     tracing::info!(
         store_id = id.as_deref().unwrap_or_default(),

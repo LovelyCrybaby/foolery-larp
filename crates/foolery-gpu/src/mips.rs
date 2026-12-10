@@ -1746,10 +1746,32 @@ pub(crate) fn kept_bytes() -> u64 {
 }
 
 /// Soft cap on unused kept mip textures (`FOOLERY_KEPT_MIP_MB`; 0 disables).
-/// Uses explicit launch cap when set, otherwise 1/24 of the card target clamped
-/// between 128 MiB and 512 MiB.
+/// Uses explicit launch cap when set (clamped on `< 24 GiB` RAM or low free RAM
+/// so legacy `2048 MB` configs cannot exhaust `16 GB` hosts), otherwise 1/24
+/// of the card target clamped between 128 MiB and 512 MiB.
+fn kept_limit_for(target: u64, cap: Option<u64>, total_ram: Option<u64>, avail_ram: Option<u64>) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    let base = cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20));
+    if base == 0 {
+        return 0;
+    }
+    if avail_ram.is_some_and(|a| a < GIB) {
+        return base.min(128 * MIB);
+    }
+    if total_ram.is_some_and(|t| t < 24 * GIB) || avail_ram.is_some_and(|a| a < 2 * GIB) {
+        return base.min(512 * MIB);
+    }
+    base
+}
+
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    kept_limit_for(
+        target,
+        cap,
+        crate::host::total_physical_ram(),
+        crate::host::available_physical_ram(),
+    )
 }
 
 fn kept_cap_override() -> Option<u64> {

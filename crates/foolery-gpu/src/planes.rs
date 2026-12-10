@@ -381,7 +381,7 @@ pub(crate) fn record(
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let aspect_vp = aspect_viewport(size);
-        let vp = aspect_vp.unwrap_or(D3D12_VIEWPORT {
+        let mut vp = aspect_vp.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -389,6 +389,17 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        // Native ultrawide output (`foolery_core::NATIVE_OUTPUT`): a 16:9 overlay plane (the UI
+        // as the title lays it out) is drawn 16:9 in the middle of the wide picture, not stretched
+        // over it (ported from larp 1.3.0).
+        if blend && foolery_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
+            let source = plane.GetDesc();
+            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
+                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
+                vp.TopLeftX += (vp.Width - width) * 0.5;
+                vp.Width = width;
+            }
+        }
         if !blend && aspect_vp.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }

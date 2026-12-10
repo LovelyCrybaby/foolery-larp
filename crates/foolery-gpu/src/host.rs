@@ -9,13 +9,13 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject, WaitForSingleObjectEx};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -122,6 +122,8 @@ pub(crate) struct Host {
     /// queue is allowed (`false` on AMD `0x1002` by default to avoid SDMA
     /// `0x887A0006` hangs; override via `FOOLERY_COPY_ENHANCED_BARRIER`).
     copy_enhanced_barrier: bool,
+    /// Shared immutable 64 KiB all-zero upload buffer for clearing reused slab tail padding.
+    zero_page: std::sync::OnceLock<Option<ID3D12Resource>>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -234,6 +236,7 @@ pub(crate) struct CopyUp {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pub(crate) alias_init: bool,
 }
 
 /// Borrowed equivalent of [`CopyUp`] so callers can submit without cloning
@@ -245,6 +248,7 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) offset: u64,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    pub(crate) alias_init: bool,
 }
 
 /// Disjoint ranges `[from, to)` of one buffer by their start, those that
@@ -806,6 +810,18 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     })
 }
 
+/// Total installed physical RAM in bytes (cached once for the process).
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data filled by `GlobalMemoryStatusEx`.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        (unsafe { GlobalMemoryStatusEx(&mut m) } != 0 && m.ullTotalPhys != 0).then_some(m.ullTotalPhys)
+    })
+}
+
 /// Remaining Windows commit headroom in bytes (`CommitLimit - CommitTotal`), from
 /// `K32GetPerformanceInfo` (cached atomically for 200 ms).
 pub(crate) fn available_commit_headroom() -> Option<u64> {
@@ -855,6 +871,35 @@ pub(crate) fn effective_ram_headroom() -> Option<u64> {
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (loose
 /// shadows), scaled by free physical RAM and `FOOLERY_OPT_HIGH_RAM_PERF`.
+/// Registers critical submission/presentation threads once with Windows MMCSS
+/// (`"Games"`) for deterministic GPU queue feeding without elevating worker pools.
+fn promote_submit_mmcss() {
+    std::thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    DONE.with(|done| {
+        if done.get() {
+            return;
+        }
+        done.set(true);
+        use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
+        use windows::core::s;
+        type AvSet = unsafe extern "system" fn(*const u16, *mut u32) -> isize;
+        // SAFETY: standard Windows system DLL lookup and static UTF-16 task name.
+        unsafe {
+            let Ok(avrt) = LoadLibraryA(s!("avrt.dll")) else {
+                return;
+            };
+            if let Some(f) = GetProcAddress(avrt, s!("AvSetMmThreadCharacteristicsW")) {
+                let set_mm: AvSet = std::mem::transmute(f);
+                let task: [u16; 6] = [b'G' as u16, b'a' as u16, b'm' as u16, b'e' as u16, b's' as u16, 0];
+                let mut index = 0u32;
+                let _ = set_mm(task.as_ptr(), &mut index);
+            }
+        }
+    });
+}
+
 fn ram_idle_ms_for(avail_phys: Option<u64>, high_ram: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const MIB: u64 = 1024 * 1024;
@@ -878,9 +923,9 @@ fn ram_idle_ms_for(avail_phys: Option<u64>, high_ram: bool) -> u64 {
             return 10_000;
         };
         if avail < CRITICAL_THRESHOLD {
-            500
+            250
         } else if avail < TIGHT_THRESHOLD {
-            1_000
+            500
         } else if avail < 4 * GIB {
             2_000
         } else if avail < 6 * GIB {
@@ -891,8 +936,20 @@ fn ram_idle_ms_for(avail_phys: Option<u64>, high_ram: bool) -> u64 {
     }
 }
 
+#[inline]
+pub(crate) fn effective_high_ram(avail_phys: Option<u64>) -> bool {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if !crate::perf_flags::opt_high_ram_perf() {
+        return false;
+    }
+    let small_host = total_physical_ram().is_some_and(|t| t < 24 * GIB);
+    let tight_avail = avail_phys.is_some_and(|a| a < GIB + 512 * MIB);
+    !(small_host && tight_avail)
+}
+
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
-    ram_idle_ms_for(avail_phys, crate::perf_flags::opt_high_ram_perf())
+    ram_idle_ms_for(avail_phys, effective_high_ram(avail_phys))
 }
 
 /// Idle lifetime for spare 16 MiB staging upload arenas.
@@ -915,7 +972,7 @@ fn upload_idle_ms_for(avail_phys: Option<u64>, high_ram: bool) -> u64 {
 }
 
 fn upload_idle_ms(avail_phys: Option<u64>) -> u64 {
-    upload_idle_ms_for(avail_phys, crate::perf_flags::opt_high_ram_perf())
+    upload_idle_ms_for(avail_phys, effective_high_ram(avail_phys))
 }
 
 /// Maximum interval between `sweep()` passes while submissions are behind.
@@ -938,7 +995,7 @@ fn sweep_behind_interval_ms_for(avail_phys: Option<u64>, high_ram: bool) -> u64 
 }
 
 fn sweep_behind_interval_ms(avail_phys: Option<u64>) -> u64 {
-    sweep_behind_interval_ms_for(avail_phys, crate::perf_flags::opt_high_ram_perf())
+    sweep_behind_interval_ms_for(avail_phys, effective_high_ram(avail_phys))
 }
 
 /// The least free physical RAM, in MiB, for making new optional card-side
@@ -1000,8 +1057,8 @@ mod host_ram_floor_tests {
         assert_eq!(ram_idle_ms_for(Some(7 * GIB), false), 10_000);
         assert_eq!(ram_idle_ms_for(Some(5 * GIB), false), 5_000);
         assert_eq!(ram_idle_ms_for(Some(3 * GIB), false), 2_000);
-        assert_eq!(ram_idle_ms_for(Some(2 * GIB), false), 1_000);
-        assert_eq!(ram_idle_ms_for(Some(1 * GIB), false), 500);
+        assert_eq!(ram_idle_ms_for(Some(2 * GIB), false), 500);
+        assert_eq!(ram_idle_ms_for(Some(1 * GIB), false), 250);
         assert_eq!(upload_idle_ms_for(Some(2 * GIB), false), 1_000);
         assert_eq!(upload_idle_ms_for(Some(4 * GIB), false), crate::staging::DEFAULT_IDLE_MS);
         assert_eq!(sweep_behind_interval_ms_for(Some(2 * GIB), false), 1_000);
@@ -1053,9 +1110,91 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 }
 
 const SWEEP_SLICE_MS: u64 = 200;
-const SWEEP_SLICES: u64 = 5;
+const SWEEP_SLICES: u64 = 6;
+
+/// The sweep's counts since the last memory line: slices run on the
+/// submitting thread; sweeps put off there while flights were in the air
+/// (`behind`); tasks run by the memory sweeper thread ([`memory_sweeper`]).
+pub(crate) static SWEEP_STATS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// When the submitting thread last ran a slice of the sweep ([`now_ms`]; 0: never).
+static LAST_SLICE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How often the memory sweeper looks.
+const SWEEPER_TICK_MS: u64 = 250;
+/// The submitting thread's sweep counts as put off after this long without a slice.
+const SWEEPER_STALE_MS: u64 = 1_000;
+
+/// `FOOLERY_MEM_SWEEPER=0` (or `off`) leaves the sweep to the submitting
+/// thread alone, as before.
+fn memory_sweeper_enabled() -> bool {
+    !std::env::var("FOOLERY_MEM_SWEEPER")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+/// Starts the memory sweeper once (at the first submission's sweep).
+fn start_memory_sweeper() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        if !memory_sweeper_enabled() {
+            tracing::info!("memory sweeper: off (FOOLERY_MEM_SWEEPER=0); the sweep runs on the submitting thread only");
+            return;
+        }
+        match std::thread::Builder::new().name("jaxe-mem-sweep".into()).spawn(memory_sweeper) {
+            Ok(_) => tracing::info!(
+                tick_ms = SWEEPER_TICK_MS,
+                "memory sweeper: started; lets idle host copies and upload arenas go while the submitting thread puts its sweep off (FOOLERY_MEM_SWEEPER)"
+            ),
+            Err(e) => tracing::warn!(%e, "memory sweeper: not started; the sweep runs on the submitting thread only"),
+        }
+    });
+}
+
+/// The memory sweeper's thread. While flights are in the air at every
+/// submission (the card fully busy, frame generation keeping a frame in
+/// flight), the submitting thread runs its sweep once per
+/// [`SWEEP_SETTLE_MS`] at most, one slice each time: every task once per
+/// 30 s, against once per 1.2 s otherwise, and idle copies and arenas
+/// pile up. This thread runs the tasks that free memory only once the card
+/// is done with it, whenever the submitting thread has run no slice for
+/// [`SWEEPER_STALE_MS`]. The upload trims take their locks without waiting
+/// (`try_lock`); the windows' table is held only for the look and the
+/// removal, under which it also hands copies out, so no copy a list or a
+/// slot is taking goes:
+/// - [`crate::shadow::let_go_idle`]: copies of windows of title memory held
+///   by no list and no slot, retired behind the submissions in the air
+///   ([`retire_release`]); the copy slabs' quarantine (`crate::copyslab::trim`,
+///   by the finished fence);
+/// - [`crate::shadow::trim_uploads`], [`crate::heapfeed::trim_uploads`]:
+///   idle upload arenas the finished submissions no longer use.
+///
+/// The other tasks (descriptor staging, buffer reclaim, the lists' save)
+/// stay on the submitting thread, where they assume nothing runs.
+fn memory_sweeper() {
+    let mut task = 0u64;
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(SWEEPER_TICK_MS));
+        let last = LAST_SLICE_MS.load(Ordering::Relaxed);
+        let now = now_ms();
+        // Before the first sweep (nothing submitted yet), or while the submitting thread sweeps itself.
+        if last == 0 || now.saturating_sub(last) < SWEEPER_STALE_MS {
+            continue;
+        }
+        let upload_idle = upload_idle_ms(effective_ram_headroom());
+        match task % 3 {
+            0 => crate::shadow::let_go_idle(),
+            1 => crate::shadow::trim_uploads(finished(), now, upload_idle),
+            _ => crate::heapfeed::trim_uploads(finished(), now, upload_idle),
+        }
+        task = task.wrapping_add(1);
+        SWEEP_STATS[2].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 fn run_sweep_slice(slice: u64, now: u64) {
+    LAST_SLICE_MS.store(now.max(1), Ordering::Relaxed);
+    SWEEP_STATS[0].fetch_add(1, Ordering::Relaxed);
     match slice % SWEEP_SLICES {
         0 => crate::pipeline::save_lists_soon(),
         1 => crate::shadow::let_go_idle(),
@@ -1066,10 +1205,11 @@ fn run_sweep_slice(slice: u64, now: u64) {
             let upload_idle = upload_idle_ms(effective_ram_headroom());
             crate::shadow::trim_uploads(finished(), now, upload_idle);
         }
-        _ => {
+        4 => {
             let upload_idle = upload_idle_ms(effective_ram_headroom());
             crate::heapfeed::trim_uploads(finished(), now, upload_idle);
         }
+        _ => crate::shadow::reclaim_idle_buffers(),
     }
 }
 
@@ -1451,7 +1591,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
     static TX: OnceLock<Option<std::sync::mpsc::SyncSender<(usize, Vec<ReleaseEntry>)>>> =
         OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, Vec<ReleaseEntry>)>(256);
         std::thread::Builder::new()
             .name("jaxe-reaper".into())
             .spawn(move || {
@@ -1894,6 +2034,54 @@ fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Resolves requested swap-chain buffer count: honors `buffers()` (`2..=4`) while
+/// frame generation is inactive so `SwapBuffers = 2 (Lower Latency)` is never
+/// silently overridden to 3 on AMD when FG is Off; ensures at least 3 while FG runs.
+fn swap_buffers_for(base: u32, fg_active: bool) -> u32 {
+    if fg_active { base.max(3) } else { base }
+}
+
+fn wanted_swap_buffers() -> u32 {
+    swap_buffers_for(buffers(), crate::xefg::on() || crate::dlssfg::requested())
+}
+
+fn parse_max_ahead_air(env_val: Option<&str>) -> Option<u64> {
+    env_val
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.min(4))
+}
+
+/// Resolves maximum earlier presents permitted still in flight ahead of a new `Present`:
+/// explicit `FOOLERY_MAX_AHEAD_AIR` (`0..=4`) takes precedence; otherwise defaults to `0`
+/// when Anti-Lag 2 is active and frame generation is off (preserving GPU overlap from draws
+/// already submitted before `Host::present` while eliminating extra queued frames), and `1`
+/// otherwise.
+fn effective_max_ahead_air(env_val: Option<&str>, antilag_active: bool, fg_active: bool) -> u64 {
+    if let Some(n) = parse_max_ahead_air(env_val) {
+        return n;
+    }
+    if antilag_active && !fg_active { 0 } else { 1 }
+}
+
+fn max_ahead_air(fg_active: bool) -> u64 {
+    static ENV_OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    let explicit = *ENV_OVERRIDE.get_or_init(|| {
+        parse_max_ahead_air(std::env::var("FOOLERY_MAX_AHEAD_AIR").ok().as_deref())
+    });
+    match explicit {
+        Some(n) => n,
+        None => effective_max_ahead_air(None, crate::antilag::active(), fg_active),
+    }
+}
+
+fn wait_for_present_slot(target_flown: u64) {
+    let mut guard = line();
+    while FINISHED.load(Ordering::Acquire) < target_flown {
+        let _noted = crate::stall::doing(crate::stall::Doing::LineWait, WHY_SYNC as u64);
+        guard = LINE_LANDED.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// A present sent ahead as submission `flown`, with `air` earlier ones not
 /// finished, whose `Present` took `call`.
 fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
@@ -2012,8 +2200,8 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
-/// The process's private bytes (around the making of lists).
-#[cfg(feature = "diagnostics")]
+/// The process's private bytes: what it is charged against the commit limit
+/// (around the making of lists in diagnostics builds; the memory line).
 pub(crate) fn private_bytes() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -2024,6 +2212,85 @@ pub(crate) fn private_bytes() -> u64 {
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
     c.PagefileUsage as u64
+}
+
+/// The release build's memory line, beside the perf breakdown at every
+/// report: what the process holds and what of it the layer's caches hold,
+/// so a step in the PC's free memory can be put down to one of them. The
+/// frame line's `free_ram` and `commit_free` are the whole PC's; this line
+/// is the process's (`FOOLERY_MEM_LINE=0` turns it off).
+fn log_memory_line() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| {
+        !std::env::var("FOOLERY_MEM_LINE")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+    }) {
+        return;
+    }
+    const MB: u64 = 1 << 20;
+    let private_mb = private_bytes() / MB;
+    let resident_mb = private_resident() / MB;
+    let card = host().and_then(|h| h.video_memory()).map_or_else(
+        || "card n/a".to_owned(),
+        |[budget, used, _, shared]| format!("card {}/{} MB, shared {} MB", used / MB, budget / MB, shared / MB),
+    );
+    let [kept_draws, kept_compute, released] = crate::pipeline::kept_counts();
+    let copies = crate::shadow::host_copy_summary().map_or_else(
+        || "busy".to_owned(),
+        |[windows, window_bytes, buffers, buffer_bytes]| {
+            format!("{windows} windows {} MB, {buffers} buffers {} MB", window_bytes / MB, buffer_bytes / MB)
+        },
+    );
+    let kept_textures_mb = crate::mips::kept_bytes() / MB;
+    let alive = |i: usize| ALIVE[i].load(Ordering::Relaxed);
+    let slices = SWEEP_STATS[0].swap(0, Ordering::Relaxed);
+    let put_off = SWEEP_STATS[1].swap(0, Ordering::Relaxed);
+    let background = SWEEP_STATS[2].swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "memory: process {private_mb} MB committed, {resident_mb} MB resident | {card} | pipelines kept \
+         {kept_draws} graphics + {kept_compute} compute ({released} released) | host copies {copies} | kept \
+         textures {kept_textures_mb} MB | lists {}, scratch {} chunks {} MB ({} spare {} MB), list uploads {} MB | \
+         sweep since the last line: {slices} slices, {put_off} put off while behind, {background} by the memory sweeper{}",
+        alive(0),
+        alive(1),
+        alive(2) / MB,
+        alive(3),
+        alive(4) / MB,
+        alive(7) / MB,
+        // The process's commit, then the system's and its limit (larp RC2): tells the two apart.
+        commit_fields(private_bytes(), system_commit()),
+    );
+}
+
+/// The system's commit charge and its limit, in bytes (`CommitTotal` and
+/// `CommitLimit` of the performance information: the commit of every
+/// process together, and what the physical memory and the page files can
+/// back). One call, no walk; `None` when the system does not answer. Said
+/// beside [`private_bytes`] in the memory line, so the system's commit
+/// can be told from the process's own.
+pub(crate) fn system_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
+    // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
+    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        return None;
+    }
+    let page = info.PageSize as u64;
+    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
+}
+
+/// The memory line's commit fields, appended after its other fields (tools
+/// read the line by its fields, so the earlier ones keep their words): the
+/// process's commit (its private bytes), then the system's commit and
+/// limit when the system said them.
+pub(crate) fn commit_fields(process: u64, system: Option<(u64, u64)>) -> String {
+    match system {
+        Some((used, limit)) => {
+            format!("; process commit {} MB; system commit {} of {} MB", process >> 20, used >> 20, limit >> 20)
+        }
+        None => format!("; process commit {} MB; system commit unknown", process >> 20),
+    }
 }
 
 /// The process's private memory that is in the PC's physical memory (the
@@ -2177,10 +2444,17 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+static HOST: OnceLock<Option<Host>> = OnceLock::new();
+
+/// The host GPU if it has been made already; never makes it (for a look
+/// that must not move the device's making earlier, as the stream budget's).
+pub(crate) fn host_if_initialized() -> Option<&'static Host> {
+    HOST.get().and_then(Option::as_ref)
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
-    static HOST: OnceLock<Option<Host>> = OnceLock::new();
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
@@ -2351,6 +2625,7 @@ fn create() -> windows::core::Result<Host> {
             enabled = copy_enhanced_barrier,
             "host device: copy-queue GLOBAL enhanced barrier batching"
         );
+        say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         crate::tdr::log();
         Ok(Host {
@@ -2376,6 +2651,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             adapter,
             copy_enhanced_barrier,
+            zero_page: std::sync::OnceLock::new(),
         })
     }
 }
@@ -6960,9 +7236,16 @@ impl Host {
                     offset: c.offset,
                     at: c.at,
                     len: c.len,
+                    alias_init: false,
                 });
             }
+            let zero = if up.iter().any(|s| s.copy.reused_slab_peek()) {
+                self.zero_page()
+            } else {
+                None
+            };
             for send in &up {
+                let alias_init = send.copy.take_reused_slab();
                 copies.push(CopyRef {
                     class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
                     to: &send.copy.buffer,
@@ -6970,7 +7253,25 @@ impl Host {
                     offset: send.offset,
                     at: send.at,
                     len: send.len,
+                    alias_init,
                 });
+                if alias_init
+                    && send.at == 0
+                    && let Some(zero_buf) = zero
+                {
+                    let aligned = send.len.max(1).next_multiple_of(1 << 16);
+                    if aligned > send.len {
+                        copies.push(CopyRef {
+                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            to: &send.copy.buffer,
+                            from: zero_buf,
+                            offset: 0,
+                            at: send.len,
+                            len: aligned - send.len,
+                            alias_init: false,
+                        });
+                    }
+                }
             }
             if let Some((ref queued, ref buffer)) = heap {
                 crate::heapfeed::append_copies(&mut copies, queued, buffer);
@@ -7065,17 +7366,42 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+            let zero = if up.iter().any(|s| s.copy.reused_slab_peek()) {
+                self.zero_page()
+            } else {
+                None
+            };
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
+            for send in &up {
+                let alias_init = send.copy.take_reused_slab();
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                copies.push(CopyUp {
+                    class,
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
                     at: send.at,
                     len: send.len,
-                })
-                .collect();
+                    alias_init,
+                });
+                if alias_init
+                    && send.at == 0
+                    && let Some(zero_buf) = zero
+                {
+                    let aligned = send.len.max(1).next_multiple_of(1 << 16);
+                    if aligned > send.len {
+                        copies.push(CopyUp {
+                            class,
+                            to: send.copy.buffer.clone(),
+                            from: zero_buf.clone(),
+                            offset: 0,
+                            at: send.len,
+                            len: aligned - send.len,
+                            alias_init: false,
+                        });
+                    }
+                }
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -7189,6 +7515,7 @@ impl Host {
                     offset: c.offset,
                     at: c.at,
                     len: c.len,
+                    alias_init: c.alias_init,
                 })
                 .collect();
             self.copy_send_refs(number, &refs);
@@ -7203,6 +7530,15 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let alias: Vec<D3D12_RESOURCE_BARRIER> = run
+                        .iter()
+                        .map(|&i| &copies[i])
+                        .filter(|c| c.alias_init)
+                        .map(|c| aliasing_barrier(&c.to))
+                        .collect();
+                    if !alias.is_empty() {
+                        list.ResourceBarrier(&alias);
+                    }
                     for copy in run.iter().map(|&i| &copies[i]) {
                         list.CopyBufferRegion(&copy.to, copy.at, &copy.from, copy.offset, copy.len);
                     }
@@ -7238,6 +7574,22 @@ impl Host {
         if count == 0 {
             return;
         }
+        let mut alias_pending = true;
+        let emit_alias = |list: &ID3D12GraphicsCommandList, pending: &mut bool| {
+            if !*pending {
+                return;
+            }
+            *pending = false;
+            let alias: Vec<D3D12_RESOURCE_BARRIER> = copies
+                .iter()
+                .filter(|c| c.alias_init)
+                .map(|c| aliasing_barrier(c.to))
+                .collect();
+            if !alias.is_empty() {
+                // SAFETY: `list` is open; reused placed buffers live until `number` finishes.
+                unsafe { list.ResourceBarrier(&alias) };
+            }
+        };
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, true, |i, len| {
                 let c = &copies[i];
@@ -7271,6 +7623,7 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        emit_alias(&list, &mut alias_pending);
                         for r_idx in 0..count {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
@@ -7306,6 +7659,7 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    emit_alias(&list, &mut alias_pending);
                     emit_run(&list, r_idx, &mut local);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -9276,6 +9630,13 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
+    /// The graphics queue goes behind every copy sent to the copy queue so far, before new tile
+    /// mappings of the pieces' buffers, which the copy queue writes (`crate::sparse::send`,
+    /// under the submission lock; `FOOLERY_TILES_AFTER_COPIES`).
+    pub(crate) fn tiles_behind_copies(&self) {
+        self.behind_copies(crate::queues::GRAPHICS);
+    }
+
     /// A send mapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
@@ -9613,6 +9974,8 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        promote_submit_mmcss();
+        crate::perf_flags::raise_record_thread_priority();
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         sendprep::begin();
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -9673,12 +10036,17 @@ impl Host {
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let now = now_ms();
         let last_swept = SWEPT.load(Ordering::Relaxed);
+        start_memory_sweeper();
         if !behind
             || (now > last_swept + 1_000
                 && now > last_swept + sweep_behind_interval_ms(effective_ram_headroom()))
         {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        } else {
+            // Put off while flights are in the air: the memory sweeper takes the
+            // memory tasks meanwhile ([`memory_sweeper`]).
+            SWEEP_STATS[1].fetch_add(1, Ordering::Relaxed);
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
@@ -10755,6 +11123,9 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(std::mem::take(&mut scratch.chunks));
         }
+        if let Some(postfx) = self.postfx_scratch.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            crate::postfx::give_back(postfx);
+        }
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -11510,26 +11881,26 @@ impl HostList {
         }
     }
 
-    /// Batched version of [`defer_refresh`] acquiring `self.deferred()` once
-    /// across many ranges (used by `draw::State::heap_buffers`).
-    pub(crate) fn defer_refresh_batch<'a>(
+    /// Owned-drain batch of [`defer_refresh`] acquiring `self.deferred()` once
+    /// across many ranges (used by `draw::State::heap_buffers`), moving each
+    /// `Arc<Shadow>` directly into `Step::Refresh` without a second clone/drop.
+    pub(crate) fn defer_refresh_batch_owned(
         &self,
-        items: impl ExactSizeIterator<Item = (&'a std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask)>,
+        items: &mut Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask)>,
     ) {
-        let count = items.len();
-        if count == 0 {
+        if items.is_empty() {
             return;
         }
         let mut deferred = self.deferred();
         let deferred = &mut *deferred;
-        deferred.refreshed.reserve(count);
-        deferred.copies.reserve(count);
-        for (shadow, address, len, ask) in items {
-            let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        deferred.refreshed.reserve(items.len());
+        deferred.copies.reserve(items.len());
+        for (shadow, address, len, ask) in items.drain(..) {
+            let key = (std::sync::Arc::as_ptr(&shadow) as usize, address, len);
             if deferred.refreshed.insert(key) {
                 deferred
                     .copies
-                    .push(Step::Refresh(shadow.clone(), address, len, ask));
+                    .push(Step::Refresh(shadow, address, len, ask));
             }
         }
     }
@@ -11885,18 +12256,10 @@ impl HostList {
             .saturating_mul(2)
             .max(needed)
             .next_multiple_of(64 << 10);
-        // A piece of a heap of ours (`crate::heaps`): a clamp writes a place
-        // of it before the execution it is for fetches there.
+        // Long-lived per-list indirect argument scratch stays committed in
+        // `Pool::Bind` so it never pins transient 32 MiB `heaps::Card` blocks.
         let host = host()?;
-        let buffer = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            alloc,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, alloc))?;
+        let buffer = host.uav_buffer(Pool::Bind, alloc)?;
         name(&buffer, || format!("indirect arguments {alloc:#x}"));
         let old = slot.replace((buffer.clone(), alloc));
         drop(slot);
@@ -13120,9 +13483,21 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+static SWAP_BUFFERS_OVERRIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets a runtime override for base swap-chain buffer count (`None` uses env/default 3; `Some(2|3|4)`).
+pub fn set_swap_buffers(count: Option<u32>) {
+    let val = count.filter(|n| (2..=4).contains(n)).unwrap_or(0);
+    SWAP_BUFFERS_OVERRIDE.store(val, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The swap chain's buffers: three by default, or what `FOOLERY_SWAP_BUFFERS` asks (2 to 4).
 fn buffers() -> u32 {
     static BUFFERS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let over = SWAP_BUFFERS_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if (2..=4).contains(&over) {
+        return over;
+    }
     *BUFFERS.get_or_init(|| {
         let asked = std::env::var("FOOLERY_SWAP_BUFFERS").ok();
         match asked.as_deref().map(str::trim).map(str::parse::<u32>) {
@@ -13143,11 +13518,59 @@ fn buffers() -> u32 {
 /// (G-SYNC, FreeSync); one that does not is held to the fixed refresh, in a
 /// window as on the whole screen. Set where the swap chain is made.
 static TEARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the swap chain was created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`
+/// so DXGI enforces `SetMaximumFrameLatency(1)` instead of defaulting to a 3-frame flip queue.
+static WAITABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn waitable_swapchain_for(env_val: Option<&str>) -> bool {
+    !matches!(
+        env_val.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn waitable_swapchain_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| waitable_swapchain_for(std::env::var("FOOLERY_WAITABLE_SWAPCHAIN").ok().as_deref()))
+}
+
+fn max_frame_latency_for(env_val: Option<&str>, fg_active: bool) -> u32 {
+    if let Some(n) = env_val.and_then(|v| v.trim().parse::<u32>().ok()) {
+        return n.clamp(1, 16);
+    }
+    if fg_active { 2 } else { 1 }
+}
+
+fn target_max_frame_latency(fg_active: bool) -> u32 {
+    static ENV_OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
+    let explicit = *ENV_OVERRIDE.get_or_init(|| {
+        std::env::var("FOOLERY_MAX_FRAME_LATENCY")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|n| n.clamp(1, 16))
+    });
+    explicit.unwrap_or_else(|| max_frame_latency_for(None, fg_active))
+}
+
+fn want_fsr_proxy_for(is_amd: bool, proxy_allowed: bool, xefg_active: bool, fg_active: bool) -> bool {
+    is_amd && proxy_allowed && !xefg_active && fg_active
+}
+
+fn swap_chain_flags_for(tearing: bool, waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    let mut flags = DXGI_SWAP_CHAIN_FLAG(0);
+    if tearing {
+        flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    }
+    if waitable {
+        flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    }
+    flags
+}
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
 fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
-    if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
+    swap_chain_flags_for(TEARING.load(Ordering::Relaxed), WAITABLE.load(Ordering::Relaxed))
 }
 
 /// The flags of a present at interval 0 ([`TEARING`]).
@@ -13155,12 +13578,30 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+struct LatencyWaitable(HANDLE);
+
+// SAFETY: Win32 event/semaphore handles returned by `GetFrameLatencyWaitableObject`
+// are kernel wait objects safe to wait on and close across threads under `Presenter`.
+unsafe impl Send for LatencyWaitable {}
+
+impl Drop for LatencyWaitable {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0.0.is_null() {
+            // SAFETY: handle returned by `IDXGISwapChain2::GetFrameLatencyWaitableObject`.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
     fsr_proxy: Option<crate::fsrfg::Proxy>,
+    latency_waitable: Option<LatencyWaitable>,
+    max_latency: u32,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    buffer_count: u32,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -13336,7 +13777,10 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(us);
+            // The stutter log (`FOOLERY_HITCH_MS`, `crate::hitch`).
+            crate::hitch::frame(us);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "foolery_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -13457,6 +13901,7 @@ impl Meter {
         crate::nullviews::line(frames);
         crate::overlay::perf::second(card_clock_line(frames, ms), copy_mb);
         crate::hostmem::second();
+        crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -13648,6 +14093,7 @@ impl Meter {
                      settles={l_settles:.2}/f ({l_wait:.1}ms: stale={l_stale:.2} read={l_read:.2} most={l_most:.2}) | \
                      heap_buf={picked_ms:.1}ms | free_ram={avail_mb}MB commit_free={commit_mb}MB"
                 );
+                log_memory_line();
             }
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -13721,6 +14167,8 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        promote_submit_mmcss();
+        crate::perf_flags::raise_record_thread_priority();
         let _zone = foolery_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
         // SAFETY: a live resource.
@@ -13765,18 +14213,52 @@ impl Host {
                 );
             }
         }
+        let xefg_active_or_owned = crate::xefg::on() || crate::xefg::has_swap_chain();
+        let fg_active = xefg_active_or_owned || crate::dlssfg::requested();
+        let need_fsr_proxy = want_fsr_proxy_for(
+            self.is_amd(),
+            crate::fsrfg::proxy_requested(),
+            xefg_active_or_owned,
+            fg_active,
+        );
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = presenter.as_mut()
+            && existing.fsr_proxy.is_some() != need_fsr_proxy
+        {
+            settle_now(WHY_SYNC);
+            if let Some(proxy) = &mut existing.fsr_proxy {
+                proxy.disable(&existing.swap_chain);
+            }
+            crate::dlssfg::release_swap_chain();
+            *presenter = None;
+        }
         if presenter.is_none() {
+            static RETRY_AFTER: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            let now = std::time::Instant::now();
+            if RETRY_AFTER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|until| now < until)
+            {
+                return None;
+            }
             *presenter = match self.presenter(width, height, format) {
-                Ok(p) => Some(p),
+                Ok(p) => {
+                    *RETRY_AFTER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    Some(p)
+                }
                 Err(e) => {
+                    *RETRY_AFTER.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(now + std::time::Duration::from_millis(250));
                     tracing::warn!(error = %e, "swap chain: not made");
                     return None;
                 }
             };
         }
         let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
+        let wanted_buffers = wanted_swap_buffers();
+        let desired_latency = target_max_frame_latency(fg_active);
+        if (p.width, p.height, p.format, p.buffer_count) != (width, height, format, wanted_buffers) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
             if let Some(proxy) = &mut p.fsr_proxy {
@@ -13786,25 +14268,41 @@ impl Host {
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(wanted_buffers, width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
+                    (p.width, p.height, p.format, p.buffer_count) = (width, height, format, wanted_buffers);
+                    if WAITABLE.load(Ordering::Relaxed)
+                        && let Ok(sc2) = p.swap_chain.cast::<IDXGISwapChain2>()
+                        // SAFETY: valid waitable swap chain after resize.
+                        && unsafe { sc2.SetMaximumFrameLatency(desired_latency) }.is_ok()
+                    {
+                        p.max_latency = desired_latency;
+                    }
                     crate::hdr::apply_swap_chain(&p.swap_chain, format);
                     tracing::info!(
                         width,
                         height,
                         format = format.0,
+                        buffers = wanted_buffers,
                         frame,
-                        "swap chain: buffers made again for another size or format"
+                        "swap chain: buffers made again for another size, format, or buffer count"
                     );
                     self.log_video_memory("right after the swap chain's buffers were made again");
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain: not resized");
+                    tracing::warn!(error = %e, width, height, buffers = wanted_buffers, "swap chain: not resized");
                     return None;
                 }
+            }
+        }
+        if WAITABLE.load(Ordering::Relaxed) && p.max_latency != desired_latency {
+            if let Ok(sc2) = p.swap_chain.cast::<IDXGISwapChain2>()
+                // SAFETY: live waitable swap chain; updates DXGI max queued flips across FG transitions.
+                && unsafe { sc2.SetMaximumFrameLatency(desired_latency) }.is_ok()
+            {
+                p.max_latency = desired_latency;
             }
         }
         // Frame generation shows the frame itself, behind the frames it
@@ -13830,16 +14328,29 @@ impl Host {
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
-            let index = p.swap_chain.GetCurrentBackBufferIndex();
-            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                return None;
-            };
-            // Sent ahead ([`late`]) unless the frame is to be
-            // read back at once (a saved or listed frame): then a list of
-            // its own, one whose last flight has finished or a new one.
+            // Bound ahead presents before pulling the next back buffer: when Anti-Lag 2 is
+            // active (non-FG), wait for prior presents to land (`max_air = 0`) while keeping
+            // full GPU overlap from the current frame's already-submitted rendering commands.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let max_air = max_ahead_air(false);
+                let mut finished = FINISHED.load(Ordering::Acquire);
+                let mut active = [0u64; 8];
+                let mut count = 0usize;
+                for &(_, flown) in &p.ahead {
+                    if flown > finished {
+                        if count < active.len() {
+                            active[count] = flown;
+                        }
+                        count += 1;
+                    }
+                }
+                if (count as u64) > max_air && count <= active.len() {
+                    let excess = count - max_air as usize;
+                    active[..count].sort_unstable();
+                    wait_for_present_slot(active[excess - 1]);
+                    finished = FINISHED.load(Ordering::Acquire);
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;
@@ -13849,6 +14360,13 @@ impl Host {
                 })
             } else {
                 None
+            };
+            if let Some(waitable) = &p.latency_waitable {
+                let _ = WaitForSingleObjectEx(waitable.0, 100, false);
+            }
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
+                return None;
             };
             let copy = match slot {
                 Some(i) => &p.ahead[i].0,
@@ -13975,10 +14493,8 @@ impl Host {
                 let _zone = foolery_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 crate::xefg::before_present();
-                if p.fsr_proxy.is_none() {
-                    crate::antilag::end_of_frame();
-                    crate::antilag::frame_type(false);
-                }
+                crate::antilag::end_of_frame();
+                crate::antilag::frame_type(false);
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
                 if flown != 0 {
@@ -14018,7 +14534,20 @@ impl Host {
                 )
             });
             TEARING.store(asked.is_ok() && tearing.as_bool(), Ordering::Relaxed);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
+            let xefg_active_or_owned = crate::xefg::on() || crate::xefg::has_swap_chain();
+            let fg_active = xefg_active_or_owned || crate::dlssfg::requested();
+            let need_fsr_proxy = want_fsr_proxy_for(
+                self.is_amd(),
+                crate::fsrfg::proxy_requested(),
+                xefg_active_or_owned,
+                fg_active,
+            );
+            WAITABLE.store(
+                waitable_swapchain_requested() && !need_fsr_proxy && !crate::xefg::on(),
+                Ordering::Relaxed,
+            );
+            let buffer_count = wanted_swap_buffers();
+            let mut desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
                 Height: height,
                 Format: format,
@@ -14027,38 +14556,74 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: buffer_count,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
             };
-            // XeSS or AMD FSR frame generation's proxy swap chain where asked for and available.
-            let xefg_proxy = crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc);
-            let amd_proxy = if self.is_amd() && crate::fsrfg::proxy_requested() && xefg_proxy.is_none() {
-                let queue = &self.queues[crate::queues::GRAPHICS];
-                match factory
-                    .cast::<IDXGIFactory>()
-                    .map_err(|e| e.to_string())
-                    .and_then(|f| crate::fsrfg::Proxy::make(&f, queue, hwnd, &desc))
-                {
-                    Ok(proxy) => Some(proxy),
+            let create_chain = |desc: &DXGI_SWAP_CHAIN_DESC1| -> windows::core::Result<(IDXGISwapChain3, Option<crate::fsrfg::Proxy>)> {
+                // XeSS or AMD FSR frame generation's proxy swap chain only while FG is active;
+                // non-FG uses standard waitable DXGI swap chain for minimum input latency.
+                let xefg_proxy = crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, desc);
+                let amd_proxy = if need_fsr_proxy && xefg_proxy.is_none() {
+                    let queue = &self.queues[crate::queues::GRAPHICS];
+                    match factory
+                        .cast::<IDXGIFactory>()
+                        .map_err(|e| e.to_string())
+                        .and_then(|f| crate::fsrfg::Proxy::make(&f, queue, hwnd, desc))
+                    {
+                        Ok(proxy) => Some(proxy),
+                        Err(error) => {
+                            tracing::warn!(%error, "FSR frame generation: AMD swap chain unavailable; using standard presentation");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                match (xefg_proxy, amd_proxy) {
+                    (Some(chain), _) => Ok((chain, None)),
+                    (None, Some((chain, mut proxy))) => {
+                        proxy.markers_bound = crate::antilag::bind_fsr_presenter(&chain);
+                        Ok((chain, Some(proxy)))
+                    }
+                    (None, None) => Ok((
+                        factory
+                            .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?,
+                        None,
+                    )),
+                }
+            };
+            let (swap_chain, fsr_proxy) = match create_chain(&desc) {
+                Ok(created) => created,
+                Err(error) if WAITABLE.load(Ordering::Relaxed) => {
+                    tracing::warn!(%error, "swap chain: waitable latency flag rejected; retrying standard flip-discard");
+                    WAITABLE.store(false, Ordering::Relaxed);
+                    desc.Flags = swap_chain_flags().0 as u32;
+                    create_chain(&desc)?
+                }
+                Err(error) => return Err(error),
+            };
+            let max_latency = target_max_frame_latency(fg_active);
+            let latency_waitable = if WAITABLE.load(Ordering::Relaxed) {
+                match swap_chain.cast::<IDXGISwapChain2>() {
+                    Ok(sc2) => {
+                        if let Err(error) = sc2.SetMaximumFrameLatency(max_latency) {
+                            tracing::warn!(%error, max_latency, "swap chain: SetMaximumFrameLatency failed");
+                            None
+                        } else {
+                            let handle = sc2.GetFrameLatencyWaitableObject();
+                            (!handle.is_invalid() && !handle.0.is_null()).then_some(LatencyWaitable(handle))
+                        }
+                    }
                     Err(error) => {
-                        tracing::warn!(%error, "FSR frame generation: AMD swap chain unavailable; using standard presentation");
+                        tracing::warn!(%error, "swap chain: IDXGISwapChain2 unavailable for waitable object");
                         None
                     }
                 }
             } else {
                 None
-            };
-            let (swap_chain, fsr_proxy) = match (xefg_proxy, amd_proxy) {
-                (Some(chain), _) => (chain, None),
-                (None, Some((chain, proxy))) => (chain, Some(proxy)),
-                (None, None) => (
-                    factory
-                        .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                        .cast::<IDXGISwapChain3>()?,
-                    None,
-                ),
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
@@ -14103,15 +14668,21 @@ impl Host {
                 height,
                 format = format.0,
                 tearing = TEARING.load(Ordering::Relaxed),
+                waitable = latency_waitable.is_some(),
+                max_latency,
+                fsr_proxy = fsr_proxy.is_some(),
                 "swap chain: presenting to a window"
             );
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
                 fsr_proxy,
+                latency_waitable,
+                max_latency,
                 width,
                 height,
                 format,
+                buffer_count,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
@@ -14341,6 +14912,15 @@ impl Host {
             .unwrap_or_default()
     }
 
+    /// The adapter's own (dedicated) memory in bytes; 0 when the system does not say.
+    pub(crate) fn adapter_memory(&self) -> u64 {
+        self.adapter
+            .as_ref()
+            // SAFETY: a plain query of a live adapter.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .map_or(0, |d| d.DedicatedVideoMemory as u64)
+    }
+
     /// Whether the host GPU adapter is an AMD GPU (`VendorId == 0x1002`).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -14555,18 +15135,36 @@ impl Host {
         }
     }
 
-    /// [`Host::uav_buffer`] for a host copy of a buffer object, placed in a
-    /// shared heap with `FOOLERY_COPY_SLAB` (`crate::copyslab`).
+    /// Shared immutable 64 KiB all-zero upload buffer for clearing tail padding of reused slabs.
+    fn zero_page(&self) -> Option<&ID3D12Resource> {
+        self.zero_page
+            .get_or_init(|| {
+                let (buf, ptr) = self.upload_buffer(Pool::Upload, 1 << 16)?;
+                // SAFETY: `ptr` maps at least 64 KiB for `buf`; zeroed once and never modified.
+                unsafe {
+                    std::ptr::write_bytes(ptr, 0, 1 << 16);
+                    buf.Unmap(0, None);
+                }
+                crate::host::name(&buf, || "copyslab zero tail upload page".into());
+                Some(buf)
+            })
+            .as_ref()
+    }
+
+        /// [`Host::uav_buffer`] for a host copy of a buffer object, placed in a
+    /// shared slab when `FOOLERY_COPY_SLAB` is active (`crate::copyslab`).
+    /// Returns `(buffer, reused_slab)` so reused ranges receive an aliasing
+    /// barrier and tail zeroing before use.
     #[track_caller]
-    pub(crate) fn uav_buffer_copy(&self, size: u64) -> Option<ID3D12Resource> {
+    pub(crate) fn uav_buffer_copy(&self, size: u64) -> Option<(ID3D12Resource, bool)> {
         if crate::copyslab::on()
-            && let Some(buffer) = crate::copyslab::buffer(&self.device, size)
+            && let Some((buffer, reused)) = crate::copyslab::buffer(&self.device, size)
         {
             crate::made::at("card buffer", size);
             note_buffer("unordered access, in a shared heap", &buffer, size);
-            return Some(buffer);
+            return Some((buffer, reused));
         }
-        self.uav_buffer(Pool::Copies, size)
+        self.uav_buffer(Pool::Copies, size).map(|b| (b, false))
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
@@ -14762,6 +15360,22 @@ fn in_flight(history: &[D3D12_AUTO_BREADCRUMB_OP], markers: &[(u32, String)], do
         text.push_str(&format!("; command {i} (op {}): {marker}", op.0));
     }
     text
+}
+
+/// D3D12 aliasing barrier initializing a newly placed resource overlapping a previously used heap range.
+#[inline]
+fn aliasing_barrier(after: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                // SAFETY: borrowed COM pointer kept alive by `copies` across `ResourceBarrier`.
+                pResourceAfter: unsafe { std::mem::transmute_copy(after) },
+            }),
+        },
+    }
 }
 
 pub(crate) fn transition(
@@ -15081,6 +15695,76 @@ pub(crate) enum CardMapped {
     Cvv,
 }
 
+/// The log's `gpu` line: the card the host device is on, as a report needs
+/// it: its name, its PCI ids, the driver's version as DXGI gives it (with
+/// NVIDIA's public number for it on an NVIDIA card), its own memory and the
+/// budget the system gives this process of it.
+fn card_line(name: &str, vendor: u32, device: u32, driver: Option<u64>, own_mb: u64, budget_mb: Option<u64>) -> String {
+    let driver = match driver {
+        Some(v) => {
+            let part = |shift: u32| (v >> shift) & 0xffff;
+            let mut text = format!("driver {}.{}.{}.{}", part(48), part(32), part(16), part(0));
+            if vendor == 0x10de {
+                // NVIDIA's public number: the third part's last digit, then the fourth (32.0.15.9144: 591.44).
+                let public = (part(16) % 10) * 10_000 + part(0);
+                text.push_str(&format!(" (NVIDIA {}.{:02})", public / 100, public % 100));
+            }
+            text
+        }
+        None => "driver version not given by the system".to_owned(),
+    };
+    let budget = match budget_mb {
+        Some(mb) => format!("the system's budget for this process {mb} MB"),
+        None => "budget not given by the system".to_owned(),
+    };
+    format!(
+        "gpu            {name} (vendor {vendor:#06x}, device {device:#06x}), {driver}, {own_mb} MB of its own memory, {budget}"
+    )
+}
+
+/// Says [`card_line`] for the host device's adapter in the log's summary
+/// lines, and keeps it for the summary a crashed run ends with.
+fn say_card(adapter: Option<&IDXGIAdapter3>) {
+    // SAFETY: plain queries of a live adapter that fill our structures.
+    let line = adapter.and_then(|adapter| unsafe {
+        let desc = adapter.GetDesc1().ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]);
+        let driver = adapter.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64);
+        let mut own = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        let budget = adapter
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut own)
+            .is_ok()
+            .then_some(own.Budget >> 20);
+        Some(card_line(
+            name.trim(),
+            desc.VendorId,
+            desc.DeviceId,
+            driver,
+            (desc.DedicatedVideoMemory >> 20) as u64,
+            budget,
+        ))
+    });
+    let line = line.unwrap_or_else(|| "gpu            the adapter of the host device is not named by the system".to_owned());
+    foolery_core::runinfo::set("gpu", line["gpu".len()..].trim_start());
+    println!("{line}");
+}
+
+#[cfg(test)]
+#[test]
+fn the_card_line_names_the_card_its_driver_and_its_memory() {
+    assert_eq!(
+        card_line("NVIDIA GeForce RTX 5060 Laptop GPU", 0x10de, 0x2d19, Some(0x0020_0000_000f_23b8), 7899, Some(7131)),
+        "gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 (NVIDIA \
+         591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB"
+    );
+    assert_eq!(
+        card_line("AMD Radeon RX 7800 XT", 0x1002, 0x747e, None, 16_368, None),
+        "gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver version not given by the system, \
+         16368 MB of its own memory, budget not given by the system"
+    );
+}
+
 const AMD_VENDOR_ID: u32 = 0x1002;
 
 /// Controls whether single-list `D3D12_BARRIER_TYPE_GLOBAL` batching on the
@@ -15114,5 +15798,165 @@ mod copy_enhanced_barrier_tests {
         assert!(!copy_enhanced_barrier_for_vendor(0x10de, Some("0")));
         assert!(!copy_enhanced_barrier_for_vendor(0x10de, Some("off")));
         assert!(!copy_enhanced_barrier_for_vendor(AMD_VENDOR_ID, Some("bogus")));
+    }
+
+    #[test]
+    fn swap_buffers_respects_low_latency_until_fg_active() {
+        assert_eq!(super::swap_buffers_for(2, false), 2);
+        assert_eq!(super::swap_buffers_for(2, true), 3);
+        assert_eq!(super::swap_buffers_for(4, true), 4);
+    }
+
+    #[test]
+    fn max_ahead_air_defaults_to_two_stage_pipeline_and_clamps() {
+        assert_eq!(super::effective_max_ahead_air(None, false, false), 1);
+        assert_eq!(super::effective_max_ahead_air(Some("bad"), false, false), 1);
+        assert_eq!(super::effective_max_ahead_air(Some("0"), false, false), 0);
+        assert_eq!(super::effective_max_ahead_air(Some(" 2 "), false, false), 2);
+        assert_eq!(super::effective_max_ahead_air(Some("99"), false, false), 4);
+        assert_eq!(super::effective_max_ahead_air(None, true, false), 0);
+        assert_eq!(super::effective_max_ahead_air(None, true, true), 1);
+        assert_eq!(super::effective_max_ahead_air(Some("1"), true, false), 1);
+    }
+
+    #[test]
+    fn waitable_swapchain_and_max_latency_helpers() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+        };
+        assert!(super::waitable_swapchain_for(None));
+        assert!(super::waitable_swapchain_for(Some("1")));
+        assert!(!super::waitable_swapchain_for(Some("0")));
+        assert!(!super::waitable_swapchain_for(Some("off")));
+        assert_eq!(super::max_frame_latency_for(None, false), 1);
+        assert_eq!(super::max_frame_latency_for(None, true), 2);
+        assert_eq!(super::max_frame_latency_for(Some("0"), false), 1);
+        assert_eq!(super::max_frame_latency_for(Some("99"), false), 16);
+        assert_eq!(
+            super::swap_chain_flags_for(true, true),
+            DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        );
+        assert_eq!(super::swap_chain_flags_for(false, false), DXGI_SWAP_CHAIN_FLAG(0));
+        assert!(!super::want_fsr_proxy_for(true, true, false, false));
+        assert!(super::want_fsr_proxy_for(true, true, false, true));
+        assert!(!super::want_fsr_proxy_for(true, false, false, true));
+        assert!(!super::want_fsr_proxy_for(true, true, true, true));
+        assert!(!super::want_fsr_proxy_for(false, true, false, true));
+    }
+
+    #[test]
+    #[ignore = "requires live Windows GPU + AMD FSR runtime (run with FOOLERY_FSR_PATH + FOOLERY_ANTILAG2=1)"]
+    fn waitable_swapchain_and_proxy_live_d3d12() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_QUEUE_DESC, D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Fence,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT_ALLOW_TEARING,
+            DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING,
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory, IDXGIFactory2, IDXGISwapChain2,
+            IDXGISwapChain3,
+        };
+        use windows::Win32::System::Threading::WaitForSingleObjectEx;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::{Interface, w};
+
+        let host = super::host().expect("D3D12 host");
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Waitable SwapChain Live Test"),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                640,
+                480,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW");
+            let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("factory");
+            let flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: 640,
+                Height: 480,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                Flags: flags.0 as u32,
+                ..Default::default()
+            };
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+                .expect("queue");
+            let factory1: IDXGIFactory = factory.cast().expect("IDXGIFactory");
+
+            // 1. Standard DXGI Waitable Swap Chain (non-FG Native path)
+            let std_chain: IDXGISwapChain3 = factory
+                .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                .expect("std CreateSwapChainForHwnd")
+                .cast()
+                .expect("std IDXGISwapChain3");
+            let std_sc2: IDXGISwapChain2 = std_chain.cast().expect("std IDXGISwapChain2");
+            std_sc2.SetMaximumFrameLatency(1).expect("std SetMaximumFrameLatency(1)");
+            let std_handle = std_sc2.GetFrameLatencyWaitableObject();
+            assert!(!std_handle.is_invalid() && !std_handle.0.is_null(), "std waitable null");
+            for i in 0..3 {
+                let wait_res = WaitForSingleObjectEx(std_handle, 500, false);
+                assert_eq!(wait_res, WAIT_OBJECT_0, "std waitable frame {i} timed out: {wait_res:?}");
+                std_chain.Present(0, DXGI_PRESENT_ALLOW_TEARING).ok().expect("std Present");
+            }
+            let wait_res = WaitForSingleObjectEx(std_handle, 500, false);
+            assert_eq!(wait_res, WAIT_OBJECT_0, "std post-present waitable timed out");
+            std_chain.ResizeBuffers(3, 640, 480, desc.Format, flags).expect("std ResizeBuffers(3)");
+            std_chain.ResizeBuffers(2, 640, 480, desc.Format, flags).expect("std ResizeBuffers(2)");
+            let _ = CloseHandle(std_handle);
+            drop(std_sc2);
+            drop(std_chain);
+
+            // 2. Live F10 toggle to AMD FSR FG proxy on SAME HWND (standard non-waitable desc)
+            let mut proxy_desc = desc;
+            proxy_desc.BufferCount = 3;
+            proxy_desc.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING.0 as u32;
+            let (proxy_chain, mut proxy) = crate::fsrfg::Proxy::make(&factory1, &queue, hwnd, &proxy_desc)
+                .expect("fsrfg::Proxy::make after std drop");
+            proxy.markers_bound = crate::antilag::bind_fsr_presenter(&proxy_chain);
+            assert!(proxy.markers_bound, "Anti-Lag 2 should bind to AMD FSR proxy");
+            drop((proxy_chain, proxy));
+
+            // 3. Live F10 toggle back to pure Waitable DXGI swap chain on SAME HWND
+            let std_chain_2: IDXGISwapChain3 = factory
+                .CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None)
+                .expect("std CreateSwapChainForHwnd after proxy drop")
+                .cast()
+                .expect("std2 IDXGISwapChain3");
+            let std_sc2_2: IDXGISwapChain2 = std_chain_2.cast().expect("std2 IDXGISwapChain2");
+            std_sc2_2.SetMaximumFrameLatency(1).expect("std2 SetMaximumFrameLatency(1)");
+            let std_handle_2 = std_sc2_2.GetFrameLatencyWaitableObject();
+            assert_eq!(WaitForSingleObjectEx(std_handle_2, 500, false), WAIT_OBJECT_0);
+            std_chain_2.Present(0, DXGI_PRESENT_ALLOW_TEARING).ok().expect("std2 Present");
+            let _ = CloseHandle(std_handle_2);
+            drop(std_sc2_2);
+            drop(std_chain_2);
+            let _ = DestroyWindow(hwnd);
+
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("device healthy");
+            queue.Signal(&fence, 1).expect("queue.Signal");
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            println!("LIVE_TEST: standard waitable <-> AMD FSR proxy <-> standard waitable OK (0 errors)");
+        }
     }
 }

@@ -160,6 +160,29 @@ fn localize_start_reason(why: &str) -> &str {
     foolery_core::i18n::text(key)
 }
 
+/// Rebuilds `settings.ini` from the current `default_text()` schema/comments
+/// while preserving every known non-default value from `existing`. Returns
+/// `Some(updated)` only if the normalized text differs.
+pub(super) fn sync_comments_preserving_values(existing: &str) -> Option<String> {
+    let cur = File::parse(existing);
+    let mut refreshed = File::parse(&default_text());
+    for e in cur.entries() {
+        if let Some(s) = SETTINGS.iter().find(|s| s.key == e.key)
+            && !e.value.eq_ignore_ascii_case("default")
+        {
+            refreshed.set(s.key, e.value, s.page);
+        }
+    }
+    let next = refreshed.text();
+    let normalized_existing = existing.replace("\r\n", "\n");
+    let normalized_existing = if normalized_existing.ends_with('\n') || normalized_existing.is_empty() {
+        normalized_existing
+    } else {
+        format!("{normalized_existing}\n")
+    };
+    (next != normalized_existing).then_some(next)
+}
+
 /// The file as it is written when there is none: every option at its
 /// default, which leaves the title's own values.
 pub(super) fn default_text() -> String {
